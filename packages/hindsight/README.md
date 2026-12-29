@@ -106,7 +106,11 @@ supply the original text and attribution from verified channel data. Slack
 requires projection even under a custom channel name because its rendered
 input can include earlier posts. Use trusted adapter data, never parse the
 rendered prompt to recover the sender.
-Per-turn metadata can describe the opening input only.
+In this example the application’s verified adapter supplies `author`, `link`
+and `body` as metadata when sending the opening message. These are
+application fields. The standard Slack adapter does not populate them.
+Read them on `ctx.session.turn.metadata`. They describe only the opening
+message, so a later contribution needs its own verified source.
 
 ```ts
 hindsightSessions({

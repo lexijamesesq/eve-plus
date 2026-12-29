@@ -60,6 +60,14 @@ it("keeps evidence when one preview expires and exposes page boundaries", async 
         more: true,
       });
     if (path.endsWith("/lost/turns")) return Response.json({}, { status: 404 });
+    if (path.endsWith("/gap/turns"))
+      return Response.json({
+        items: [
+          { ...note, seq: 1 },
+          { ...note, seq: 3, content: "Withdrawn." },
+        ],
+        more: false,
+      });
     if (expired)
       return Response.json({ items: [{ ...note, seq: 7, content: "Withdrawn." }], more: false });
     const from = Number(url.searchParams.get("from_seq"));
@@ -84,6 +92,12 @@ it("keeps evidence when one preview expires and exposes page boundaries", async 
   expect(await inspect.execute({ session, from: 3 }, tool)).toMatchObject({
     items: [{ text: "Withdrawn." }],
     nextFrom: null,
+  });
+
+  expect(await inspect.execute({ session: "lost" }, tool)).toEqual({ status: "missing_session" });
+  expect(await inspect.execute({ session: "gap" }, tool)).toMatchObject({
+    status: "partial",
+    items: [{ seq: 1 }, { seq: 3, text: "Withdrawn." }],
   });
 
   expired = true;

@@ -143,7 +143,9 @@ it("does not expose a private service failure to diagnostics", async () => {
   const ctx = context("blue", "failure", [user("sensitive input")]);
   start(ctx);
   vi.stubGlobal("fetch", async () => Response.json({ detail: "sensitive input" }, { status: 503 }));
-  await expect(capture(ctx)).rejects.toThrow(/Hindsight capture failed/);
+  await expect(capture(ctx)).rejects.toThrow(
+    /^Hindsight capture failed \(append, operation [a-f0-9]{16}\)$/,
+  );
 });
 
 it("projects only the verified opening post and labels a mixed steer without guessing", async () => {
@@ -237,6 +239,14 @@ it("requires a projection for Slack under a custom channel name", async () => {
   const base = context("shared", "renamed", [user(message)]);
   const ctx = {
     ...base,
+    session: {
+      ...base.session,
+      turn: {
+        id: base.turn.id,
+        sequence: 0,
+        metadata: { author: post.author.userId, link: post.ts, body: post.text },
+      },
+    },
     conversation: {
       principalType: "user",
       audience: "private",
@@ -259,10 +269,18 @@ it("requires a projection for Slack under a custom channel name", async () => {
   const projected = hindsightSessions({
     apiUrl: "https://history.invalid",
     apiKey: null,
-    project(_message, _ctx, { opening }) {
-      return opening
-        ? { role: "user", speaker: post.author.userId, source: post.ts, text: post.text }
-        : null;
+    project(message, ctx, { opening }) {
+      if (message.role !== "user") return undefined;
+      const post = ctx.session.turn.metadata;
+      if (
+        !opening ||
+        typeof post?.body !== "string" ||
+        typeof post.author !== "string" ||
+        typeof post.link !== "string"
+      ) {
+        throw new Error("Missing verified post");
+      }
+      return { role: "user", speaker: post.author, source: post.link, text: post.body };
     },
   });
   projected.recall["turn.started"](ctx);

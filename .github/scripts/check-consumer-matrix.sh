@@ -47,14 +47,28 @@ for PACKAGE_DIR in packages/*/; do
 	fi
 done
 
-# Writes a consumer of the agent next to eve $1, depending on the rest of the arguments (<package_dir>#<ref>), and
-# prints its directory.
+# Use the same generator and peer checks for both consumer fixtures.
 new_consumer() {
-	local consumer
+	local fixture=$1 consumer
+	shift
 	consumer="$(mktemp -d "$WORK_ROOT/matrix.XXXXXX")"
-	cp -R "$SCRIPTS/consumer-agent/." "$consumer/"
+	cp -R "$SCRIPTS/$fixture/." "$consumer/"
 	node "$SCRIPTS/write-consumer.mjs" "$consumer" "$REPO" "$CONSUMER_PNPM" "$@" >/dev/null
 	echo "$consumer"
+}
+
+reject_peer() {
+	local consumer=$1 version=$2
+	if (cd "$consumer" && pnpm install --lockfile-only) >"$consumer/install.log" 2>&1; then
+		echo "FAIL eve $version: strict peers accepted it" >&2
+		exit 1
+	elif grep -qF "unmet peer eve" "$consumer/install.log"; then
+		echo "PASS eve $version: strict peers refuse it"
+	else
+		cat "$consumer/install.log" >&2
+		echo "FAIL eve $version: the install failed for a reason other than eve's peer range" >&2
+		exit 1
+	fi
 }
 
 # Every slot, the mount and the sandbox the agent declares are in the compiled server.
@@ -68,7 +82,7 @@ compiled_whole() {
 	done
 }
 
-CONSUMER="$(new_consumer "$EVE" "${PACKAGES[@]}")"
+CONSUMER="$(new_consumer consumer-agent "$EVE" "${PACKAGES[@]}")"
 if ! (cd "$CONSUMER" && pnpm install); then
 	echo "FAIL eve $EVE: the consumer install failed" >&2
 	exit 1
@@ -96,39 +110,17 @@ if (reconcile?.timezone !== "America/New_York") process.exitCode = 1;
 fi
 echo "PASS eve $EVE: installs with strict peers, imports, writes, and compiles the agent with the configured timezone"
 
-EXCLUDED_CONSUMER="$(new_consumer "$EXCLUDED_EVE" "${PACKAGES[@]}")"
-if (cd "$EXCLUDED_CONSUMER" && pnpm install --lockfile-only) >"$EXCLUDED_CONSUMER/install.log" 2>&1; then
-	echo "FAIL eve $EXCLUDED_EVE: strict peers accepted it" >&2
-	exit 1
-elif grep -qF "unmet peer eve" "$EXCLUDED_CONSUMER/install.log"; then
-	echo "PASS eve $EXCLUDED_EVE: strict peers refuse it"
-else
-	cat "$EXCLUDED_CONSUMER/install.log" >&2
-	echo "FAIL eve $EXCLUDED_EVE: the install failed for a reason other than eve's peer range" >&2
-	exit 1
-fi
+EXCLUDED_CONSUMER="$(new_consumer consumer-agent "$EXCLUDED_EVE" "${PACKAGES[@]}")"
+reject_peer "$EXCLUDED_CONSUMER" "$EXCLUDED_EVE"
 
-# The Sessions slot has a different eve peer. Compile the documented binding alone.
-history_consumer() {
-	local consumer
-	consumer="$(mktemp -d "$WORK_ROOT/history.XXXXXX")"
-	cp -R "$SCRIPTS/history-agent/." "$consumer/"
-	node "$SCRIPTS/write-consumer.mjs" "$consumer" "$REPO" "$CONSUMER_PNPM" "$1" "$HISTORY" >/dev/null
-	echo "$consumer"
-}
-
+# The Sessions slot has a different eve peer. Exercise its installed capture path.
 HISTORY_EVE="$(node -p 'require("./packages/hindsight/package.json").devDependencies.eve')"
-QUICKSTART="$(history_consumer "$HISTORY_EVE")"
-(cd "$QUICKSTART" && pnpm install && pnpm exec eve build)
-echo "PASS hindsight on eve $HISTORY_EVE: the quickstart compiles"
-
-EXCLUDED_CONSUMER="$(history_consumer "$EVE")"
-if (cd "$EXCLUDED_CONSUMER" && pnpm install --lockfile-only) >"$EXCLUDED_CONSUMER/install.log" 2>&1; then
-	echo "FAIL hindsight: strict peers accepted eve $EVE" >&2
-	exit 1
-elif grep -qF "unmet peer eve" "$EXCLUDED_CONSUMER/install.log"; then
-	echo "PASS hindsight: strict peers refuse eve $EVE"
-else
-	cat "$EXCLUDED_CONSUMER/install.log" >&2
+QUICKSTART="$(new_consumer history-agent "$HISTORY_EVE" "$HISTORY")"
+if ! (cd "$QUICKSTART" && pnpm install && pnpm exec eve build && pnpm exec eve eval capture --strict); then
+	echo "FAIL hindsight on eve $HISTORY_EVE: quickstart install, build or capture failed" >&2
 	exit 1
 fi
+echo "PASS hindsight on eve $HISTORY_EVE: the quickstart compiles and captures two turns"
+
+EXCLUDED_CONSUMER="$(new_consumer history-agent "$EVE" "$HISTORY")"
+reject_peer "$EXCLUDED_CONSUMER" "$EVE"

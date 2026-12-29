@@ -1,3 +1,4 @@
 import { defineAgent } from "eve";
+import { mockModel } from "eve/evals";
 
-export default defineAgent({ model: "anthropic/claude-sonnet-5" });
+export default defineAgent({ model: mockModel("Noted.") });
