@@ -58,6 +58,7 @@ type Boundary = {
   started: string;
   live?: {
     caller: string;
+    bank: string;
     target: string;
     opened: boolean;
     sent: string[];
@@ -282,6 +283,7 @@ async function begin(ctx: MemoryTurnStartedContext, options: Options, live: bool
           });
           const state = {
             caller: caller(ctx.session.auth),
+            bank: req.path.bank_id,
             target: digest(req.client.getConfig().baseUrl ?? ""),
             opened: !!data,
             sent: [],

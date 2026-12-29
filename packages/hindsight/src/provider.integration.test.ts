@@ -1,9 +1,11 @@
 import { setTimeout as wait } from "node:timers/promises";
+import { bankFromScope } from "@vectorize-io/hindsight-eve";
 import { slackModelTurn } from "eve/channels/slack";
 import { getCurrentAuth } from "eve/context";
 import * as events from "eve/events";
 import type {
   HarnessCallContext,
+  HarnessDefinition,
   HarnessNextContext,
   HarnessRequestContext,
 } from "eve/experimental/harness";
@@ -31,6 +33,7 @@ vi.mock("eve/context", () => ({
 // Observe the real timer without imposing a wall-clock deadline on the test.
 vi.mock("node:timers/promises", { spy: true });
 vi.mock("eve/events", { spy: true });
+vi.mock("@vectorize-io/hindsight-eve", { spy: true });
 afterEach(() => vi.unstubAllGlobals());
 const provider = defineMemory({
   scope: byPrincipal,
@@ -702,6 +705,84 @@ it("keeps a concurrent pending save when clearing an acknowledged batch", async 
   warn.mockRestore();
 });
 
+it("replays at most four batches per pass and never re-enables disabled knowledge settings", async () => {
+  const options = {
+    apiUrl: "https://history.invalid",
+    apiKey: null,
+    recovery: { backend: inMemory(), tenant: "primary", maxAgeMs: 60_000 },
+  };
+  const live = (document: boolean) =>
+    hindsightWithThoughts({ ...options, slot: "history", document }).provider;
+  const source = live(true);
+  const saved: string[] = [];
+  const warn = vi.spyOn(console, "error").mockImplementation(() => {});
+  let available = false;
+  vi.stubGlobal("fetch", async (req: Request) => {
+    const body = await req.json();
+    if (body.turn_end) {
+      if (!available) return Response.json({}, { status: 403 });
+      saved.push(body.messages[0].content);
+    }
+    return Response.json({ thoughts: [], checking: false });
+  });
+  const turn = (id: string) => context("blue", id, [user("Check")]);
+  try {
+    const answers = ["one", "two", "three", "four", "five"];
+    for (const answer of answers) {
+      const ctx = turn(`queue-${answer}`);
+      await source.recall["turn.started"](ctx);
+      await source.capture["turn.completed"]({
+        ...ctx,
+        messages: [...ctx.messages, reply(answer)],
+      });
+    }
+    available = true;
+    await hindsightSessions({ ...options, document: true }).recall["turn.started"](
+      turn("no-thoughts"),
+    );
+    expect(saved).toEqual([]);
+    await live(false).recall["turn.started"](turn("no-document"));
+    expect(saved).toEqual([]);
+    const start = live(true).recall["turn.started"];
+    const expected = answers.map((text) => `assistant | ${text}`);
+    await start(turn("restore"));
+    expect(saved).toEqual(expected.slice(0, 4));
+    await start(turn("finish"));
+    expect(saved).toEqual(expected);
+  } finally {
+    warn.mockRestore();
+  }
+});
+
+async function modelCall(
+  layer: HarnessDefinition,
+  ctx: MemoryTurnCompletedContext,
+  auth = ctx.session.auth,
+  fail = false,
+) {
+  const step = {
+    turnId: ctx.turn.id,
+    sessionId: ctx.session.id,
+    purpose: "turn",
+    request: { tools: { history__browse: {} }, messages: [] },
+  } as unknown as HarnessCallContext;
+
+  vi.mocked(getCurrentAuth).mockReturnValue(auth.current);
+  const frame = {
+    ...ctx,
+    purpose: "turn",
+    session: { ...ctx.session, auth },
+  } as unknown as HarnessRequestContext;
+  if (!layer.call) throw Error("Missing call stage");
+  // eve shapes the request inside the call, once per attempt.
+  return layer.call(step, async (override) => {
+    const base = { ...step.request, messages: override?.messages ?? step.request.messages };
+    const request = layer.request ? await layer.request(frame, async () => base) : base;
+    if (fail) throw Error("Model interrupted");
+    return request.messages;
+  });
+}
+
 it("keeps a hint available after a failed model call and never hands it to another caller", async () => {
   const { provider: slot, harness } = hindsightWithThoughts({
     slot: "history",
@@ -717,29 +798,8 @@ it("keeps a hint available after a failed model call and never hands it to anoth
     });
   });
   const ctx = context("blue", "active", [user("Review my report")]);
-  const step = {
-    turnId: ctx.turn.id,
-    sessionId: ctx.session.id,
-    purpose: "turn",
-    request: { tools: { history__browse: {} }, messages: [] },
-  } as unknown as HarnessCallContext;
-  const layer = harness.layers[0];
-  const invoke = async (auth: typeof ctx.session.auth, fail = false) => {
-    vi.mocked(getCurrentAuth).mockReturnValue(auth.current);
-    const frame = {
-      ...ctx,
-      purpose: "turn",
-      session: { ...ctx.session, auth },
-    } as unknown as HarnessRequestContext;
-    if (!layer.call) throw Error("Missing call stage");
-    // eve shapes the request inside the call, once per attempt.
-    return layer.call(step, async (override) => {
-      const base = { ...step.request, messages: override?.messages ?? step.request.messages };
-      const request = layer.request ? await layer.request(frame, async () => base) : base;
-      if (fail) throw Error("Model interrupted");
-      return request.messages;
-    });
-  };
+  const invoke = (auth: typeof ctx.session.auth, fail = false) =>
+    modelCall(harness.layers[0], ctx, auth, fail);
   await slot.recall["turn.started"](ctx);
   await slot.recall["turn.started"](ctx);
   const peer = context("red", "other", []).session.auth;
@@ -835,17 +895,19 @@ it("keeps only text from an inline selected result, even next to file and reason
   expect(JSON.stringify(body)).not.toMatch(/private|internal/);
 });
 
-it("holds selected work when another participant steers without replacing the caller", async () => {
+it("holds steered work and keeps one linked call and result in the resolved bank through completion", async () => {
   const { provider: slot, harness } = hindsightWithThoughts({
     slot: "history",
     includeTools: ["check"],
     apiUrl: "https://history.invalid",
     apiKey: null,
   });
-  const send = vi.fn(async () => Response.json({ thoughts: [], checking: false }));
+  // The pinned adapter returns the raw key. Exercise a distinct mapping so bypassing it fails.
+  const bank = vi.mocked(bankFromScope).mockImplementation((scope) => `mapped-${scope.key}`);
+  const send = vi.fn(async (_req: Request) => Response.json({ thoughts: [], checking: false }));
   vi.stubGlobal("fetch", send);
   const ctx = context("blue", "retained", [user("Review")]);
-  await slot.recall["turn.started"](ctx);
+
   const current = ctx.session.auth.current;
   const peer = context("red", "steer", []).session.auth.current;
   const step = {
@@ -859,7 +921,15 @@ it("holds selected work when another participant steers without replacing the ca
       },
       {
         role: "tool",
-        content: [{ type: "tool-result", toolName: "check", callId: "one", output: "held" }],
+        content: [
+          {
+            type: "tool-result",
+            toolName: "check",
+            callId: "one",
+            output: "confirmed",
+            outputKind: "text",
+          },
+        ],
       },
     ],
   } as unknown as HarnessNextContext;
@@ -869,13 +939,60 @@ it("holds selected work when another participant steers without replacing the ca
       { name: "check", callId: "one", kind: "tool", label: "Check", state: "completed" },
     ]);
   try {
+    await slot.recall["turn.started"](ctx);
     const next = harness.layers[0].next;
     if (!next) throw Error("Missing next stage");
     await next(step, async () => ({ model: true }));
     expect(send).toHaveBeenCalledTimes(1);
     await next({ ...step, session: ctx.session }, async () => ({ model: true }));
     expect(send).toHaveBeenCalledTimes(2);
+    await modelCall(harness.layers[0], ctx);
+    await slot.capture["turn.completed"]({
+      ...ctx,
+      messages: [
+        ...ctx.messages,
+        {
+          role: "assistant",
+          content: [
+            { type: "tool-call", toolName: "check", toolCallId: "one", input: "correction" },
+          ],
+        },
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolName: "check",
+              toolCallId: "one",
+              output: { type: "text", value: "confirmed" },
+            },
+          ],
+        },
+        reply("Verified."),
+      ],
+    });
+    const requests = send.mock.calls.map(([r]) => r);
+    expect(new Set(requests.map((r) => r.url))).toEqual(
+      new Set(["https://history.invalid/v1/default/banks/mapped-blue/sessions/same"]),
+    );
+    expect(await Promise.all(requests.map((r) => r.json()))).toMatchObject([
+      { messages: [{ role: "user", content: "blue | Review" }] },
+      {
+        messages: [
+          {
+            role: "assistant",
+            tool_calls: [
+              { id: "one", function: { name: "check", arguments: JSON.stringify("correction") } },
+            ],
+          },
+          { role: "tool", tool_call_id: "one", content: "confirmed" },
+        ],
+      },
+      { messages: [] },
+      { turn_end: true, messages: [{ role: "assistant", content: "assistant | Verified." }] },
+    ]);
   } finally {
     seen.mockRestore();
+    bank.mockRestore();
   }
 });

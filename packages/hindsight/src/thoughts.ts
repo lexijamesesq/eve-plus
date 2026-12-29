@@ -87,10 +87,11 @@ export function hindsightWithThoughts(options: Omit<Options, "project"> & { slot
       !marker?.key ||
       marker.turn !== ctx.turn.id ||
       !live?.opened ||
+      !live.bank ||
       caller(ctx.session.auth) !== live.caller
     )
       return;
-    return { marker, live, key: marker.key };
+    return { marker, live };
   }
 
   const harness = defineHarness({
@@ -100,10 +101,10 @@ export function hindsightWithThoughts(options: Omit<Options, "project"> & { slot
       try {
         const current = active(ctx);
         if (!current) return action;
-        const { marker, live, key } = current;
+        const { marker, live } = current;
         const messages = selectedWork(ctx, options.includeTools, live.sent, marker.start);
         if (!messages.length) return action;
-        const req = connection(options, key, AbortSignal.timeout(1500), ctx.abortSignal);
+        const req = connection(options, live.bank, AbortSignal.timeout(1500), ctx.abortSignal);
         if (digest(req.client.getConfig().baseUrl ?? "") !== live.target) return action;
         const { data } = await append(req, sessionId(ctx.session.id), { messages });
         if (!data) throw Error();
@@ -126,8 +127,8 @@ export function hindsightWithThoughts(options: Omit<Options, "project"> & { slot
       try {
         const current = active(ctx);
         if (!current) return request;
-        const { live, key } = current;
-        const req = connection(options, key, AbortSignal.timeout(1500), ctx.abortSignal);
+        const { live } = current;
+        const req = connection(options, live.bank, AbortSignal.timeout(1500), ctx.abortSignal);
         if (digest(req.client.getConfig().baseUrl ?? "") !== live.target) return request;
         const { data } = await append(req, sessionId(ctx.session.id), {
           messages: [],
