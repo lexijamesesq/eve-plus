@@ -41,7 +41,7 @@ it("keeps evidence when one preview expires and exposes page boundaries", async 
   const note = {
     role: "user",
     at: "2026-05-01T00:00:00Z",
-    content: "Rae | note-17 | " + "x".repeat(2100),
+    content: "Rae | note-17 | " + "x".repeat(1783) + "🟠".repeat(2010) + " Correction: wait.",
   };
   let expired = false;
   const fetch = vi.fn(async (request: Request) => {
@@ -63,7 +63,7 @@ it("keeps evidence when one preview expires and exposes page boundaries", async 
     if (path.endsWith("/gap/turns"))
       return Response.json({
         items: [
-          { ...note, seq: 1 },
+          { ...note, seq: 1, content: "Begin" },
           { ...note, seq: 3, content: "Withdrawn." },
         ],
         more: false,
@@ -87,8 +87,20 @@ it("keeps evidence when one preview expires and exposes page boundaries", async 
     more: true,
   });
   const first = await inspect.execute({ session, from: 2, limit: 1 }, tool);
-  expect(first).toMatchObject({ items: [{ seq: 2, truncated: true }], nextFrom: 3 });
+  expect(first).toMatchObject({
+    items: [{ seq: 2, truncated: true }],
+    nextFrom: 2,
+    nextOffset: 1800,
+  });
   expect(JSON.stringify(first)).not.toContain(note.content);
+  const middle = await inspect.execute({ session, from: 2, offset: 1800 }, tool);
+  expect(middle).toMatchObject({ nextFrom: 2, nextOffset: 3600 });
+  const end = await inspect.execute({ session, from: 2, offset: 3600 }, tool);
+  expect(end).toMatchObject({ nextFrom: 3, nextOffset: 0 });
+  const pages = [first, middle, end].map((part) =>
+    "items" in part && Array.isArray(part.items) ? part.items[0].text : "",
+  );
+  expect(pages.join("")).toEqual(note.content);
   expect(await inspect.execute({ session, from: 3 }, tool)).toMatchObject({
     items: [{ text: "Withdrawn." }],
     nextFrom: null,
@@ -101,6 +113,10 @@ it("keeps evidence when one preview expires and exposes page boundaries", async 
   });
 
   expired = true;
+  expect(await inspect.execute({ session, from: 2, offset: 1800 }, tool)).toMatchObject({
+    status: "partial",
+    items: [{ seq: 7, text: "Withdrawn." }],
+  });
   expect(await browse.execute({}, tool)).toMatchObject({
     status: "partial",
     sessions: [{ session, preview: { seq: 7, text: "Withdrawn." } }],

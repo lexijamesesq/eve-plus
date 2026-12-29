@@ -40,8 +40,19 @@ export function request(
 }
 type RequestOptions = ReturnType<typeof request>;
 
-function excerpt(text = "", max = 400) {
-  return { text: text.slice(0, max), truncated: text.length > max };
+function excerpt(text = "", max = 400, offset = 0) {
+  const chars = Array.from(text);
+  return {
+    text: chars.slice(offset, offset + max).join(""),
+    truncated: chars.length > offset + max,
+  };
+}
+
+type Turn = NonNullable<Awaited<ReturnType<typeof sdk.listSessionTurns>>["data"]>["items"][number];
+function readable(turn: Turn) {
+  if (turn.role === "assistant" && turn.tool_calls?.length)
+    return [turn.content, JSON.stringify(turn.tool_calls)].filter(Boolean).join("\n");
+  return turn.content ?? "";
 }
 
 async function preview(req: RequestOptions, session_id: string, from_seq: number, exact: boolean) {
@@ -51,8 +62,9 @@ async function preview(req: RequestOptions, session_id: string, from_seq: number
     query: { from_seq, limit: 1 },
   });
   const item = data?.items[0];
-  if (!item?.content || (exact && item.seq !== from_seq)) return null;
-  return { seq: item.seq, at: item.at, role: item.role, ...excerpt(item.content) };
+  if (!item || (exact && item.seq !== from_seq)) return null;
+  const text = readable(item);
+  return text ? { seq: item.seq, at: item.at, role: item.role, ...excerpt(text) } : null;
 }
 
 export function discovery(options: ConnectionOptions, ctx: MemoryToolsContext) {
@@ -142,14 +154,15 @@ export function discovery(options: ConnectionOptions, ctx: MemoryToolsContext) {
     }),
     inspect: defineTool({
       description:
-        "Read an exchange in order. Start before a hit for context, then follow nextFrom. " +
+        "Read in order. Continue with nextFrom as from and nextOffset as offset until nextFrom is null. " +
         caution,
       inputSchema: z.object({
         session: sessionId,
         from: z.number().int().positive().optional(),
+        offset: z.number().int().nonnegative().optional(),
         limit: page,
       }),
-      execute: ({ session, from = 1, limit = 8 }, tool) =>
+      execute: ({ session, from = 1, offset = 0, limit = 8 }, tool) =>
         read(tool.abortSignal, async (req) => {
           const { data, response } = await sdk.listSessionTurns({
             ...req,
@@ -157,15 +170,31 @@ export function discovery(options: ConnectionOptions, ctx: MemoryToolsContext) {
             query: { from_seq: from, limit },
           });
           if (!data) return failure(response, "missing_session");
-          const items = data.items
-            .slice(0, limit)
-            .map(({ seq, at, role, content }) => ({ seq, at, role, ...excerpt(content, 1800) }));
+          const items = [];
+          const size = 1800;
+          for (const turn of data.items.slice(0, limit)) {
+            const { seq, at, role } = turn;
+            // Hindsight returns seq >= from, even when the requested row has expired.
+            const part = excerpt(readable(turn), size, seq === from ? offset : 0);
+            items.push({
+              seq,
+              at,
+              role,
+              ...part,
+              ...(role === "tool" && {
+                tool_call_id: turn.tool_call_id,
+                is_error: turn.is_error,
+              }),
+            });
+            if (part.truncated) break;
+          }
           const last = items.at(-1);
           return {
             status: items.some((item, i) => item.seq !== from + i || !item.text) ? "partial" : "ok",
             session,
             items,
-            nextFrom: data.more && last ? last.seq + 1 : null,
+            nextFrom: last?.truncated ? last.seq : data.more && last ? last.seq + 1 : null,
+            nextOffset: last?.truncated ? (last.seq === from ? offset : 0) + size : 0,
             caution,
           };
         }),

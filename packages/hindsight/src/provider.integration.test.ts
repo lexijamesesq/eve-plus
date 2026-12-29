@@ -213,7 +213,7 @@ it("excludes adjacent cancelled or silent sends without losing a subsequent stee
   ]);
 });
 
-it("requires a projection for Slack under a custom channel name", async () => {
+it("keeps rendered Slack input and its reply without attributing the whole rendering to one person", async () => {
   const writes: Request[] = [];
   vi.stubGlobal("fetch", async (req: Request) => {
     writes.push(req);
@@ -256,7 +256,14 @@ it("requires a projection for Slack under a custom channel name", async () => {
     },
   } as MemoryTurnCompletedContext;
   start(ctx);
-  await expect(capture(ctx)).rejects.toThrow(/projection/);
+  await capture({ ...ctx, messages: [...ctx.messages, reply("Received.")] });
+  const rendered = (await writes[0].json()).messages;
+  expect(rendered).toMatchObject([
+    { role: "user", content: "eve rendered Slack input | slack:T1:C1 | " + message },
+    { role: "assistant", content: "assistant | slack:T1:C1 | Received." },
+  ]);
+  expect(rendered[0].content).toContain("Earlier post");
+  expect(rendered[0].content).toContain("private guidance");
   const webhook = {
     ...base,
     session: {
@@ -264,8 +271,10 @@ it("requires a projection for Slack under a custom channel name", async () => {
       auth: { current: { principalId: "U1", authenticator: "slack-webhook" } },
     },
   } as MemoryTurnCompletedContext;
-  await expect(capture(webhook)).rejects.toThrow(/projection/);
-  expect(writes).toHaveLength(0);
+  await capture(webhook);
+  expect((await writes[1].json()).messages[0].content).toEqual(
+    "eve rendered Slack input | " + message,
+  );
   const projected = hindsightSessions({
     apiUrl: "https://history.invalid",
     apiKey: null,
@@ -285,7 +294,116 @@ it("requires a projection for Slack under a custom channel name", async () => {
   });
   projected.recall["turn.started"](ctx);
   await projected.capture["turn.completed"](ctx);
-  expect((await writes[0].json()).messages).toEqual([
+  expect((await writes[2].json()).messages).toEqual([
     { id: expect.any(String), role: "user", content: "U1 | 2 | New request" },
   ]);
+});
+
+it("stores only selected communication calls and their matching results in the same turn", async () => {
+  const writes: Request[] = [];
+  vi.stubGlobal("fetch", async (req: Request) => {
+    writes.push(req);
+    return Response.json({ thoughts: [], checking: false });
+  });
+  const slot = hindsightSessions({
+    apiUrl: "https://history.invalid",
+    apiKey: null,
+    includeTools: ["ask"],
+  });
+  const ctx = context("blue", "communication", [user("Check the run")]);
+  await slot.recall["turn.started"](ctx);
+  const question = { peer: "reviewer", message: "When did it finish?" };
+  const answer = { status: "completed", task: "t1", context: "c2", text: "At noon." };
+  await slot.capture["turn.completed"]({
+    ...ctx,
+    messages: [
+      ...ctx.messages,
+      {
+        role: "assistant",
+        content: [
+          { type: "text", text: "Checking." },
+          { type: "tool-call", toolName: "ask", toolCallId: "a", input: question },
+          { type: "tool-call", toolName: "lookup", toolCallId: "b", input: "sensitive" },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolName: "lookup",
+            toolCallId: "b",
+            output: { type: "text", value: "sensitive" },
+          },
+          {
+            type: "tool-result",
+            toolName: "ask",
+            toolCallId: "old",
+            output: { type: "text", value: "sensitive" },
+          },
+          {
+            type: "tool-result",
+            toolName: "ask",
+            toolCallId: "a",
+            output: { type: "json", value: answer },
+          },
+        ],
+      },
+      reply("Verified."),
+    ],
+  });
+  expect(writes).toHaveLength(1);
+  const { messages } = await writes[0].json();
+  expect(messages).toMatchObject([
+    { role: "user", content: "blue | Check the run" },
+    {
+      role: "assistant",
+      content: "assistant | Checking.",
+      tool_calls: [
+        {
+          id: "a",
+          type: "function",
+          function: { name: "ask", arguments: JSON.stringify(question) },
+        },
+      ],
+    },
+    { role: "tool", tool_call_id: "a", content: JSON.stringify(answer), is_error: false },
+    { role: "assistant", content: "assistant | Verified." },
+  ]);
+  expect(JSON.stringify(messages)).not.toContain("sensitive");
+});
+
+it("opts into document saving and scoped automatic recall without a second write", async () => {
+  const requests: Request[] = [];
+  vi.stubEnv("HINDSIGHT_BANK_ID", "other");
+  vi.stubGlobal("fetch", async (req: Request) => {
+    requests.push(req);
+    return Response.json({ results: [{ id: "1", text: "Earlier observation" }] });
+  });
+  try {
+    const slot = hindsightSessions({
+      apiUrl: "https://history.invalid",
+      apiKey: null,
+      document: true,
+      recall: { types: ["observation"] },
+    });
+    const input = [user("Cancelled request"), user("What changed?")];
+    const ctx = context("blue", "knowledge", input, input);
+    expect(await slot.recall["turn.started"](ctx)).toMatchObject({
+      messages: [{ content: expect.stringContaining("Earlier observation") }],
+    });
+    await slot.capture["turn.completed"](ctx);
+    expect(requests).toHaveLength(2);
+    expect(requests[0].url).toContain("/banks/blue/memories/recall");
+    expect(await requests[0].json()).toMatchObject({
+      query: "What changed?",
+      types: ["observation"],
+    });
+    expect(requests[1].url).toContain("/banks/blue/sessions/");
+    expect(await requests[1].json()).toMatchObject({
+      session: { document: true, thoughts: false },
+    });
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });

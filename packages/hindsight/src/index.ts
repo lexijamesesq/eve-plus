@@ -1,6 +1,12 @@
 import { createHash } from "node:crypto";
 import { sdk } from "@vectorize-io/hindsight-client";
-import type { ConnectionOptions } from "@vectorize-io/hindsight-eve";
+import {
+  buildRecallContent,
+  buildRecallQuery,
+  type ConnectionOptions,
+  RECALL_MESSAGE_ID,
+  type RecallOptions,
+} from "@vectorize-io/hindsight-eve";
 import { defineState, type HistoryMessage } from "eve/context";
 import {
   defineMemoryProvider,
@@ -16,7 +22,16 @@ interface Entry {
   speaker?: string;
   source?: string;
 }
+type SessionMessage = NonNullable<
+  Parameters<typeof sdk.appendSession>[0]["body"]["messages"]
+>[number];
 interface Options extends ConnectionOptions {
+  /** Let Hindsight save the session into its document for knowledge extraction. */
+  document?: boolean;
+  /** Recall from this scope's bank before each turn. Off by default. */
+  recall?: boolean | Omit<RecallOptions, "signal">;
+  /** Store the named tools' model-visible arguments and results, including sensitive text. */
+  includeTools?: readonly string[];
   /** Return undefined for ordinary text, null to omit, or the entries to keep in its place. */
   project?: (
     message: HistoryMessage,
@@ -65,7 +80,40 @@ function mark(ctx: MemoryTurnStartedContext) {
     // Recall must never prevent an answer. Capture will reject a missing or stale marker.
     console.error("Hindsight turn boundary unavailable");
   }
-  return null;
+}
+
+// Use the same scoped SDK connection as discovery and the official eve recall format.
+async function recall(ctx: MemoryTurnStartedContext, options: Options) {
+  try {
+    const {
+      budget = "mid",
+      maxTokens = 1024,
+      types,
+    } = typeof options.recall === "object" ? options.recall : {};
+    const { data, response } = await sdk.recallMemories({
+      ...request(options, ctx),
+      body: {
+        query: buildRecallQuery(ctx.turn.input.slice(-1)),
+        budget,
+        max_tokens: maxTokens,
+        types,
+      },
+    });
+    if (!data && response?.status !== 404) throw Error("Recall unavailable");
+    const results = data?.results.map(({ id, text }) => ({ id, text })) ?? [];
+    return { messages: [{ id: RECALL_MESSAGE_ID, content: buildRecallContent(results) }] };
+  } catch {
+    if (!ctx.abortSignal.aborted) console.error("Hindsight recall unavailable");
+    return null;
+  }
+}
+
+type ToolPart = Extract<HistoryMessage, { role: "tool" }>["content"][number];
+function resultText(output: Extract<ToolPart, { type: "tool-result" }>["output"]) {
+  if (output.type === "execution-denied") return output.reason ?? "Denied";
+  if (output.type === "content")
+    return output.value.map((p) => (p.type === "text" ? p.text : "")).join("");
+  return typeof output.value === "string" ? output.value : JSON.stringify(output.value);
 }
 
 function project(ctx: MemoryTurnCompletedContext, options: Options) {
@@ -80,11 +128,10 @@ function project(ctx: MemoryTurnCompletedContext, options: Options) {
     marker.fingerprint !== digest(JSON.stringify(ctx.messages[marker.start]))
   )
     throw Error("Turn boundary unavailable");
-  const entries: Entry[] = [];
+  const entries: Omit<SessionMessage, "id">[] = [];
+  const selected = new Map<string, string>();
   const auth = ctx.session.auth;
-  const inputSpeaker = auth.steeredBy?.length
-    ? "unknown"
-    : (auth.current?.principalId ?? "unknown");
+
   const source =
     ctx.session.schedule?.definition ??
     ctx.conversation?.space?.id ??
@@ -95,6 +142,12 @@ function project(ctx: MemoryTurnCompletedContext, options: Options) {
     space?.workspaceId?.startsWith("slack:") ||
     auth.current?.authenticator === "slack-webhook" ||
     ctx.conversation?.channel.kind === "channel:slack";
+  // Slack supplies a rendering that can include several speakers and channel guidance.
+  const inputSpeaker = slack
+    ? "eve rendered Slack input"
+    : auth.steeredBy?.length
+      ? "unknown"
+      : (auth.current?.principalId ?? "unknown");
   for (const [i, message] of ctx.messages.slice(marker.start).entries()) {
     if (
       message.role === "system" ||
@@ -103,31 +156,62 @@ function project(ctx: MemoryTurnCompletedContext, options: Options) {
       continue;
     const custom = options.project?.(message, ctx, { opening: i === 0 });
     if (custom !== undefined) {
-      if (custom) entries.push(...(Array.isArray(custom) ? custom : [custom]));
+      if (custom) {
+        for (const { role, speaker, source, text } of Array.isArray(custom) ? custom : [custom])
+          entries.push({ role, content: [speaker, source, text].filter(Boolean).join(" | ") });
+      }
       continue;
     }
-    if (message.role === "tool") continue;
-    // A Slack message can contain a rendered thread, user profiles and channel guidance.
-    if (message.role === "user" && slack) throw Error("Channel projection required");
+    if (message.role === "tool") {
+      for (const part of message.content) {
+        if (part.type !== "tool-result" || selected.get(part.toolCallId) !== part.toolName)
+          continue;
+        const { output } = part;
+        entries.push({
+          role: "tool",
+          tool_call_id: part.toolCallId,
+          is_error: output.type === "execution-denied" || output.type.startsWith("error-"),
+          content: resultText(output),
+        });
+      }
+      continue;
+    }
     const text =
       typeof message.content === "string"
         ? message.content
         : message.content.map((p) => (p.type === "text" ? p.text : "")).join("");
-    if (!text.trim()) continue;
+    const calls: NonNullable<SessionMessage["tool_calls"]> = [];
+    if (message.role === "assistant" && typeof message.content !== "string") {
+      for (const part of message.content) {
+        if (part.type !== "tool-call" || !options.includeTools?.includes(part.toolName)) continue;
+        selected.set(part.toolCallId, part.toolName);
+        calls.push({
+          id: part.toolCallId,
+          type: "function",
+          function: { name: part.toolName, arguments: JSON.stringify(part.input) },
+        });
+      }
+    }
+    if (!text.trim() && !calls.length) continue;
+    const speaker = message.role === "assistant" ? "assistant" : inputSpeaker;
     entries.push({
       role: message.role,
-      text,
-      speaker: message.role === "user" ? inputSpeaker : "assistant",
-      source,
+      content: text.trim() ? [speaker, source, text].filter(Boolean).join(" | ") : "",
+      ...(calls.length && { tool_calls: calls }),
     });
   }
   return entries;
 }
 
-/** Searchable conversation history with no automatic recall or document extraction. */
+/** Scoped conversation history. Document saving and automatic recall are opt-in. */
 export function hindsightSessions(options: Options = {}) {
   return defineMemoryProvider({
-    recall: { "turn.started": mark },
+    recall: {
+      "turn.started"(ctx: MemoryTurnStartedContext) {
+        mark(ctx);
+        return options.recall ? recall(ctx, options) : null;
+      },
+    },
     capture: {
       async "turn.completed"(ctx: MemoryTurnCompletedContext) {
         const id = digest(ctx.operationId);
@@ -140,16 +224,19 @@ export function hindsightSessions(options: Options = {}) {
           stage = "append";
           req.signal.throwIfAborted();
           const session_id = ctx.session.id.length <= 256 ? ctx.session.id : digest(ctx.session.id);
-          const messages = entries.map(({ role, text, speaker, source }, i) => ({
+          const messages = entries.map((entry, i) => ({
             id: `${id}-${i}`,
-            role,
-            content: [speaker, source, text].filter(Boolean).join(" | "),
+            ...entry,
           }));
           await sdk.appendSession({
             ...req,
             throwOnError: true,
             path: { ...req.path, session_id },
-            body: { session: { document: false, thoughts: false }, messages, turn_end: true },
+            body: {
+              session: { document: options.document ?? false, thoughts: false },
+              messages,
+              turn_end: true,
+            },
           });
         } catch {
           throw Error(`Hindsight capture failed (${stage}, operation ${id.slice(0, 16)})`);

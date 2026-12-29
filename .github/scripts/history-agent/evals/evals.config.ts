@@ -6,12 +6,17 @@ import { defineEvalConfig } from "eve/evals";
 export default defineEvalConfig({
   async setup() {
     const received = Promise.withResolvers<void>();
-    const writes: { path: string; messages: { role: string; content: string }[] }[] = [];
+    const writes: {
+      path: string;
+      session: { document: boolean; thoughts: boolean };
+      messages: { role: string; content: string }[];
+    }[] = [];
     const server = createServer(async (request, response) => {
       if (request.method !== "POST") return response.writeHead(405).end();
       let body = "";
       for await (const chunk of request) body += chunk;
-      writes.push({ path: request.url ?? "", messages: JSON.parse(body).messages });
+      const { session, messages } = JSON.parse(body);
+      writes.push({ path: request.url ?? "", session, messages });
       response.writeHead(200, { "Content-Type": "application/json" });
       response.end(JSON.stringify({ thoughts: [], checking: false }));
       if (writes.length === 2) received.resolve();

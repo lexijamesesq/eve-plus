@@ -16,7 +16,9 @@ export default defineEval<typeof config>({
     assert.equal(writes[0].path, writes[1].path);
     assert.ok(writes[0].path.includes(turn.session.id));
     for (const [i, text] of ["Release the sample.", "Withdraw the release."].entries()) {
-      const { messages } = writes[i];
+      const { messages, session } = writes[i];
+      assert.equal(session.document, false);
+      assert.equal(session.thoughts, false);
       assert.deepEqual(
         messages.map((m) => m.role),
         ["user", "assistant"],

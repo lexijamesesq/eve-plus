@@ -2,7 +2,7 @@
 
 Give an eve agent tools to browse, search and read previous conversations. A completed
 turn appends to [Hindsight Sessions](https://hindsight.ai/oss/developer/sessions).
-The provider returns no automatic recall. It leaves eve in charge of sessions.
+By default there is no automatic recall or extraction. eve runs the conversation.
 
 ## Install
 
@@ -34,119 +34,139 @@ import. Disabling scripts can omit the compiled entry point.
 
 ## Connect a slot
 
+For an agent with its own history, create one file. Set `HINDSIGHT_API_URL`
+and `HINDSIGHT_API_KEY` in its runtime environment.
+
 ```ts
 // agent/memory/history.ts
 import { hindsightSessions } from "@eve-plus/hindsight";
 import { defineMemory } from "eve/memory";
-import { byPrincipal } from "eve/memory/scope";
 
 export default defineMemory({
   description: "Find and read previous conversations.",
-  scope: byPrincipal,
+  scope: "self",
   provider: hindsightSessions(),
 });
 ```
 
-Set HINDSIGHT_API_URL to your server's base URL and HINDSIGHT_API_KEY to its
-API key. With no URL, the official integration defaults to Hindsight Cloud and
-requires a key. Options `apiUrl` and `apiKey` override the environment. Pass
-`apiKey: null` for an isolated server without authentication. To require a
-specific destination, validate your URL before supplying it. Test with a
-disposable server before sending conversations. Import, build and tool
-registration require neither a network connection nor credentials.
+This agent can consult its own work while helping different callers. Use this
+scope only where the agent has that authority. Callers who receive its replies
+need no direct bank access. Consider who can invoke tools or see their results,
+including through the channel or session stream.
 
-[Choose a scope](https://eve.dev/docs/memory) for the audience that may read
-the entire history. Each resolved key maps to one bank. Choose an explicit,
-stable namespace per application and environment if paths can change. Returning
-null from scope disables the slot. A session ID grants no access. For read-only
-access, bind just the provider's tools with a null recall. For capture only,
-bind its recall and capture together. Use identical namespaces and scopes on
-corresponding readers and writers. Mount only one writer for an exchange.
+The bank ID is eve's resolved scope key. A session ID alone grants no access.
+[The default namespace](https://eve.dev/docs/memory) distinguishes agents and
+deployments. For self-hosted workers with the same application path, set a
+stable, distinct `namespace` for each application, environment and agent.
+Changing it selects another history. For a separate history per caller,
+use `scope: byPrincipal` from `eve/memory/scope`. A scope function can return
+`null` to disable the whole slot. Native notes can keep their own slots.
 
-Separate private and shared audiences even when the same person participates.
-A principal alone cannot distinguish a direct message from a shared channel.
-Check the authenticated caller and the conversation space in your scope
-resolver. Disable the slot when the audience is unknown. A hook continuation
-can inherit the caller’s identity. Use trusted application metadata on the
-opening turn to identify automated input, and omit or label it in `project`.
-If the application cannot distinguish it, disable capture for that context.
-Do not treat inherited identity as evidence that a person spoke or approved
-an action.
+Options `apiUrl` and `apiKey` override the environment. The official integration
+defaults to Hindsight Cloud if no URL is configured. For a self-hosted server
+set the destination explicitly. Pass `apiKey: null` only for an isolated server
+without authentication. Import, build and tool registration need no credentials.
 
 ## Find an exchange
 
-- `history__browse` returns recent sessions with a dated preview. Pass
-  `nextOffset` as `offset` for another page.
-- `history__search` takes `q` and an optional `session`. Each hit includes
-  its sequence, time, matching snippet and the start of the message for
-  attribution. Refine the words or session when `more` is true.
-- `history__inspect` takes `session` and an optional one-based `from`.
-  Start a few messages before a hit and pass `nextFrom` to continue.
+- `history__browse` lists recent sessions with dated previews. Pass
+  `nextOffset` as `offset` to see more.
+- `history__search` takes `q` and an optional `session`. Each hit includes its
+  sequence, time, matching snippet and the start of the message. Refine the
+  words or session when `more` is true.
+- `history__inspect` takes `session` and optional `from` (one-based sequence)
+  and `offset` (zero-based Unicode character position). To continue, pass
+  `nextFrom` as `from` and `nextOffset` as `offset`. A long message resumes
+  at the same sequence. Stop when `nextFrom` is null.
 
-Use `limit` from 1 to 8. Previews and snippets show up to 400 characters,
-inspection up to 1,800 per message. Check `truncated` and follow the source
-when you need the full text. The server stamps receipt time. Results are
-historical evidence. Check current instructions, withdrawals, authorization
-and delivery at the original source.
+Use `limit` from 1 to 8. Previews show up to 400 characters. Inspection
+returns up to 1,800 per message and stops at the first unfinished one.
+Hindsight returns whole rows, so continuing a long message reads it again.
+In 1.4.1, long content is indexed at the first and last 4,096 characters.
+A search can miss a correction in the middle. Inspect the source session.
 
-## Decide what to keep
+## Choose what to retain
 
-Plain text input and assistant text are captured by default. Sender and source
-labels travel with each message. An assistant's text does not establish delivery.
-A mixed-principal steer has uncertain authorship. Framework messages, imported
-history, reasoning and raw tool traffic are excluded. Text can still contain
-sensitive information, including quotes from another conversation.
+The slot appends once after a successful turn. It keeps ordinary user and
+assistant text, including incoming peer messages. Labels use the caller
+identity and available channel, space or schedule. They identify context.
+A hook can inherit a caller, and a steer can mix speakers. Neither the caller
+label nor an assistant reply proves who approved or delivered an action.
+Framework input, separate imported history rows and reasoning are excluded.
 
-Use `project(message, ctx, { opening })` to replace a contribution with
-`{ role, speaker, source, text }` or a list of contributions. Return null to
-omit it, or undefined to keep the default. Roles are user and assistant.
-For a communication tool select only the intended message and its safe receipt.
-Never replay arbitrary results. For a channel that wraps input in prompts,
-supply the original text and attribution from verified channel data. Slack
-requires projection even under a custom channel name because its rendered
-input can include earlier posts. Use trusted adapter data, never parse the
-rendered prompt to recover the sender.
-In this example the application’s verified adapter supplies `author`, `link`
-and `body` as metadata when sending the opening message. These are
-application fields. The standard Slack adapter does not populate them.
-Read them on `ctx.session.turn.metadata`. They describe only the opening
-message, so a later contribution needs its own verified source.
+**Slack** supplies the text eve rendered for the agent. It can include earlier
+thread messages, channel guidance and configured profile fields. The slot
+labels it as rendered Slack input and keeps the reply. It cannot recover a
+verified standalone post from that rendering. Exclude a channel via scope or
+omit a message with the existing `project` option. Returning `null` from
+`project(message, ctx, { opening })` omits the message, `undefined` keeps the
+default and `{ role, speaker, source, text }` or an array replaces it.
+Projection affects capture only.
+
+**Outgoing peer conversations** often run through a tool. Opt in by its exact
+eve name, for example `hindsightSessions({ includeTools: ["ask"] })`. This
+retains its model-visible arguments and matching text or JSON results,
+including errors and any sensitive fields. Choose only tools whose content
+belongs in history. Other tool traffic is excluded by default. The original
+call and result stay linked by ID in native Sessions records. Inspection shows
+the call with its assistant message and the result as a tool row. Arguments
+are outside the text index. The bank's `session_index_tool_output` default
+governs result indexing for a new session. Unindexed results remain readable.
+Content already omitted by a tool or eve cannot be recovered here.
+
+## Optional knowledge
+
+Enable document saving and automatic recall independently on the same slot.
+For example, replace just the provider in the example above.
 
 ```ts
-hindsightSessions({
-  project(message, ctx, { opening }) {
-    if (message.role !== "user") return undefined;
-    const post = ctx.session.turn.metadata;
-    if (!opening || typeof post?.body !== "string" ||
-        typeof post.author !== "string" || typeof post.link !== "string") {
-      throw new Error("Missing verified post");
-    }
-    return { role: "user", speaker: post.author, source: post.link, text: post.body };
-  },
-});
+provider: hindsightSessions({
+  document: true,
+  recall: { budget: "low", maxTokens: 512, types: ["world", "experience", "observation"] },
+}),
 ```
+
+- `document` defaults to false. With it on, Hindsight asynchronously saves
+  the conversation to its session document. Hindsight owns indexing,
+  extraction and consolidation. There is no separate retain call. Its
+  document omits tool results and reduces calls to short action lines.
+  The original Sessions records remain the place to inspect tool exchanges.
+- `recall` defaults to false. Set it to true for the standard medium budget
+  and 1,024 tokens, or supply the options above. At turn start the provider
+  queries the same bank and uses the official eve integration's memory
+  format. The query uses the latest input, which can include channel context.
+  Recall can read existing knowledge with document saving off. It adds a
+  request and model context. Background thoughts stay off in all modes.
+- Choose graph-assisted retrieval and observation generation through
+  Hindsight's bank settings (`enable_graph_retrieval`, `enable_observations`).
+  Recall can use existing links and observations. Selecting observation
+  results does not create them. The slot exposes no separate graph browser.
+  Provision extraction models, workers and retention on the server.
+
+In [Hindsight 1.4.1](https://github.com/hindsightai/hindsight/blob/v1.4.1/hindsight-api-slim/hindsight_api/engine/sessions/service.py),
+an append updates the named flags even on an existing session. Turning
+document saving on can process previously retained unsaved turns in that
+session. Dormant sessions do not all change. A bank default change alone
+does not rewrite existing sessions. The native session update API can change
+their flags separately. Previously saved or expired ranges are not replayed.
+Turning an option off leaves existing data and in-flight work in place.
 
 ## Failure and retention
 
-A native eve state marker records the opening position, scope and input digest
-for the turn. Capture checks that marker before reading the settled history.
-An absent marker, changed scope or rewritten opening block (including some
-compactions) can leave a gap. There is no compaction writer. Cancelled or
-failed turns and routines without a turn leave no record. A completed turn
-can also outlive a failed append. Check eve's capture diagnostics for the
-stage and opaque operation reference. A later successful search cannot
-certify completeness.
+A native eve state marker records the opening position, scope and input digest.
+A missing or rewritten boundary (including some compactions), cancelled or
+failed turn, or failed append can leave a gap. Capture errors log the stage
+and opaque operation reference without suppressing the answer. Hindsight
+1.4.1 accepts up to 500 messages per append and keeps at most 100,000
+characters of each message's content, including labels.
 
-Operations use an eight-second timeout and honor cancellation. Tools distinguish
-missing banks or sessions, interrupted requests, timeout and unavailability
-from a successful empty result. Missing previews or sequence gaps can give
-partial results. Browse shows the first surviving message and its actual
-sequence when an earlier message has expired. Search attaches a beginning
-only when it belongs to the exact hit.
+Requests have an eight-second deadline and honor cancellation. Missing
+previews and sequence gaps can yield partial results. A missing session
+or bank is different from a successful empty search. A 404 can also mean
+the server has Sessions disabled. History cannot certify completeness.
 
-The provider requests neither documents nor background thoughts. Use dedicated
-banks. Hindsight retention is independent of eve. Clearing or ending a session
-does not erase the copy. Stable message IDs protect retries only while the server
-remembers those IDs. Expiry can leave session metadata and a late replay may
-restore expired text. Verify deletion separately, including any logs, backups
-and derived records created by other integrations.
+Ending or clearing an eve session leaves Hindsight data intact. Turn expiry
+can leave session metadata. Stable message IDs protect retries only while the
+server remembers them. A late replay can restore expired text. Deleting a
+Session does not remove its document. Delete derived documents separately
+and verify pending work, facts, observations, logs and backups.
