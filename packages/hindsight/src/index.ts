@@ -218,7 +218,7 @@ async function append(
   const interrupted = request && (!response || response.ok) && error instanceof TypeError;
   if (!interrupted && ![408, 429, 500, 502, 503, 504].includes(response?.status ?? 0)) throw error;
   const after = response?.headers.get("Retry-After");
-  if (after && after !== "0" && after !== "1") throw error;
+  if (after != null && after !== "0" && after !== "1") throw error;
   await wait(after === "1" ? 1000 : 200, undefined, { signal: batch.signal });
   batch.signal.throwIfAborted();
   await sdk.appendSession({ ...batch, throwOnError: true });

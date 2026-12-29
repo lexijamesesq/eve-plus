@@ -139,7 +139,9 @@ provider: hindsightSessions({
   queries the same bank and uses the official eve integration's memory
   format. The query uses the latest input, which can include channel context.
   For a framework or imported row, it uses the integration's default query
-  for preferences and working context. Quoted text stays intact.
+  for preferences and working context. Sessions capture preserves quoted
+  text. For the recall query, the official helper normalizes whitespace
+  and truncates the text to at most 2,000 characters.
   Recall can read existing knowledge with document saving off. It adds a
   request and model context. Background thoughts stay off in all modes.
 - Choose graph-assisted retrieval and observation generation through

@@ -178,22 +178,26 @@ it.each([
   expect(send).toHaveBeenCalledTimes(attempts);
 });
 
-it("does not retry after cancellation or ahead of a server backoff", async () => {
+it("does not retry after cancellation or with a long or invalid Retry-After", async () => {
   const controller = new AbortController();
   const ctx = { ...context("blue", "wait", [user("Update")]), abortSignal: controller.signal };
   start(ctx);
-  const send = vi.fn(
-    async () => new Response(null, { status: 503, headers: { "Retry-After": "60" } }),
-  );
+  const send = vi.fn<() => Promise<Response>>();
   vi.stubGlobal("fetch", send);
-  await expect(capture(ctx)).rejects.toThrow(/capture failed/);
-  expect(send).toHaveBeenCalledTimes(1);
+  for (const after of ["60", ""]) {
+    send.mockImplementation(
+      async () => new Response(null, { status: 503, headers: { "Retry-After": after } }),
+    );
+    await expect(capture(ctx)).rejects.toThrow(/capture failed/);
+    expect(send).toHaveBeenCalledTimes(1);
+    send.mockClear();
+  }
   send.mockImplementation(async () => {
     controller.abort();
     return new Response(null, { status: 503 });
   });
   await expect(capture(ctx)).rejects.toThrow(/capture failed/);
-  expect(send).toHaveBeenCalledTimes(2);
+  expect(send).toHaveBeenCalledTimes(1);
 });
 
 it("projects only the verified opening post and labels a mixed steer without guessing", async () => {
