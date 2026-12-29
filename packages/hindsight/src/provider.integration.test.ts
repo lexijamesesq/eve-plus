@@ -144,3 +144,41 @@ it("does not expose a private service failure to diagnostics", async () => {
   vi.stubGlobal("fetch", async () => Response.json({ detail: "sensitive input" }, { status: 503 }));
   await expect(capture(ctx)).rejects.toThrow(/Hindsight capture failed/);
 });
+
+it("projects only the verified opening post and labels a mixed steer without guessing", async () => {
+  const requests: Request[] = [];
+  vi.stubGlobal("fetch", async (req: Request) => {
+    requests.push(req);
+    return Response.json({ thoughts: [], checking: false });
+  });
+  const original = context("shared", "mixed", [user("wrapped prompt with prior history")]);
+  const ctx = {
+    ...original,
+    session: {
+      ...original.session,
+      auth: {
+        ...original.session.auth,
+        steeredBy: [
+          { principalId: "other", authenticator: "test", principalType: "user", attributes: {} },
+        ],
+      },
+    },
+  } as MemoryTurnCompletedContext;
+  const slot = hindsightSessions({
+    apiUrl: "https://history.invalid",
+    apiKey: null,
+    project(message, _ctx, { opening }) {
+      if (opening) return { role: "user", speaker: "owner", source: "room/7", text: "Start" };
+      if (message.role === "assistant") return null;
+    },
+  });
+  slot.recall["turn.started"](ctx);
+  await slot.capture["turn.completed"]({
+    ...ctx,
+    messages: [...ctx.messages, user("Cancel"), reply("private answer")],
+  });
+  expect((await requests[0].json()).messages).toMatchObject([
+    { content: "owner | room/7 | Start" },
+    { content: "unknown | Cancel" },
+  ]);
+});
