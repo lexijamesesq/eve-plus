@@ -24,6 +24,14 @@ allowBuilds:
   "@eve-plus/hindsight@https://codeload.github.com/lexijamesesq/eve-plus/tar.gz/COMMIT#path:packages/hindsight": true
 ```
 
+The key selects a pinned Git source. By default pnpm may also run sibling
+packages’ prepare scripts inside that checkout. With pnpm 12.31.0, set
+`PNPM_CONFIG_RECURSIVE_INSTALL=false` for installation and deployment to
+limit preparation to the selected package. For a consuming workspace, use
+`pnpm -r install --frozen-lockfile` explicitly to install its own projects.
+Keep the same permission during offline deployment and verify the packaged
+import. Disabling scripts can omit the compiled entry point.
+
 ## Connect a slot
 
 ```ts
@@ -55,6 +63,16 @@ access, bind just the provider's tools with a null recall. For capture only,
 bind its recall and capture together. Use identical namespaces and scopes on
 corresponding readers and writers. Mount only one writer for an exchange.
 
+Separate private and shared audiences even when the same person participates.
+A principal alone cannot distinguish a direct message from a shared channel.
+Check the authenticated caller and the conversation space in your scope
+resolver. Disable the slot when the audience is unknown. A hook continuation
+can inherit the caller’s identity. Use trusted application metadata on the
+opening turn to identify automated input, and omit or label it in `project`.
+If the application cannot distinguish it, disable capture for that context.
+Do not treat inherited identity as evidence that a person spoke or approved
+an action.
+
 ## Find an exchange
 
 - `history__browse` returns recent sessions with a dated preview. Pass
@@ -85,7 +103,9 @@ omit it, or undefined to keep the default. Roles are user and assistant.
 For a communication tool select only the intended message and its safe receipt.
 Never replay arbitrary results. For a channel that wraps input in prompts,
 supply the original text and attribution from verified channel data. Slack
-requires projection because its rendered input can include earlier posts.
+requires projection even under a custom channel name because its rendered
+input can include earlier posts. Use trusted adapter data, never parse the
+rendered prompt to recover the sender.
 Per-turn metadata can describe the opening input only.
 
 ```ts
@@ -116,7 +136,9 @@ certify completeness.
 Operations use an eight-second timeout and honor cancellation. Tools distinguish
 missing banks or sessions, interrupted requests, timeout and unavailability
 from a successful empty result. Missing previews or sequence gaps can give
-partial results.
+partial results. Browse shows the first surviving message and its actual
+sequence when an earlier message has expired. Search attaches a beginning
+only when it belongs to the exact hit.
 
 The provider requests neither documents nor background thoughts. Use dedicated
 banks. Hindsight retention is independent of eve. Clearing or ending a session

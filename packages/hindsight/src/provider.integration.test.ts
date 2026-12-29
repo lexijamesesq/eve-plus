@@ -1,3 +1,4 @@
+import { slackModelTurn } from "eve/channels/slack";
 import { defineMemory, type MemoryTurnCompletedContext } from "eve/memory";
 import { byPrincipal } from "eve/memory/scope";
 import type { ToolContext } from "eve/tools";
@@ -180,5 +181,93 @@ it("projects only the verified opening post and labels a mixed steer without gue
   expect((await requests[0].json()).messages).toMatchObject([
     { content: "owner | room/7 | Start" },
     { content: "unknown | Cancel" },
+  ]);
+});
+
+it("excludes adjacent cancelled or silent sends without losing a subsequent steer", async () => {
+  const writes: Request[] = [];
+  vi.stubGlobal("fetch", async (req: Request) => {
+    writes.push(req);
+    return Response.json({ thoughts: [], checking: false });
+  });
+  const cancelled = user("Private request");
+  start(context("red", "cancelled", [cancelled]));
+  // Eve preserves cancelled input. Its next recall includes the adjacent user rows.
+  const quiet = context("blue", "quiet", [cancelled, user("Silent")], [cancelled, user("Silent")]);
+  start(quiet);
+  await capture(quiet);
+  const input = [...quiet.messages, user("New request")];
+  const fresh = context("blue", "fresh", input, input);
+  start(fresh);
+  await capture({ ...fresh, messages: [...input, user("Amendment"), reply("Done")] });
+  const entries = await Promise.all(
+    writes.map(async (req) =>
+      (await req.json()).messages.map((m: { content: string }) => m.content),
+    ),
+  );
+  expect(entries).toEqual([
+    ["blue | Silent"],
+    ["blue | New request", "blue | Amendment", "assistant | Done"],
+  ]);
+});
+
+it("requires a projection for Slack under a custom channel name", async () => {
+  const writes: Request[] = [];
+  vi.stubGlobal("fetch", async (req: Request) => {
+    writes.push(req);
+    return Response.json({ thoughts: [], checking: false });
+  });
+  const post = {
+    channelId: "C1",
+    teamId: "T1",
+    threadTs: "1",
+    ts: "2",
+    text: "New request",
+    author: { userId: "U1", email: "owner@example.invalid" },
+  };
+  const { message } = slackModelTurn({
+    message: post,
+    guidance: "private guidance",
+    isMentioned: true,
+    thread: {
+      startsSession: false,
+      messages: [{ isMe: false, threadTs: "1", ts: "1", user: "U2", text: "Earlier post" }],
+    },
+  });
+  const base = context("shared", "renamed", [user(message)]);
+  const ctx = {
+    ...base,
+    conversation: {
+      principalType: "user",
+      audience: "private",
+      environment: "development",
+      channel: { kind: "channel:support", name: "support" },
+      space: { id: "slack:T1:C1", workspaceId: "slack:T1", type: "shared" },
+    },
+  } as MemoryTurnCompletedContext;
+  start(ctx);
+  await expect(capture(ctx)).rejects.toThrow(/projection/);
+  const webhook = {
+    ...base,
+    session: {
+      ...base.session,
+      auth: { current: { principalId: "U1", authenticator: "slack-webhook" } },
+    },
+  } as MemoryTurnCompletedContext;
+  await expect(capture(webhook)).rejects.toThrow(/projection/);
+  expect(writes).toHaveLength(0);
+  const projected = hindsightSessions({
+    apiUrl: "https://history.invalid",
+    apiKey: null,
+    project(_message, _ctx, { opening }) {
+      return opening
+        ? { role: "user", speaker: post.author.userId, source: post.ts, text: post.text }
+        : null;
+    },
+  });
+  projected.recall["turn.started"](ctx);
+  await projected.capture["turn.completed"](ctx);
+  expect((await writes[0].json()).messages).toEqual([
+    { id: expect.any(String), role: "user", content: "U1 | 2 | New request" },
   ]);
 });

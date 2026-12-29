@@ -44,14 +44,14 @@ function excerpt(text = "", max = 400) {
   return { text: text.slice(0, max), truncated: text.length > max };
 }
 
-async function preview(req: RequestOptions, session_id: string, from_seq: number) {
+async function preview(req: RequestOptions, session_id: string, from_seq: number, exact: boolean) {
   const { data } = await sdk.listSessionTurns({
     ...req,
     path: { ...req.path, session_id },
     query: { from_seq, limit: 1 },
   });
   const item = data?.items[0];
-  if (!item?.content || item.seq !== from_seq) return null;
+  if (!item?.content || (exact && item.seq !== from_seq)) return null;
   return { seq: item.seq, at: item.at, role: item.role, ...excerpt(item.content) };
 }
 
@@ -92,12 +92,12 @@ export function discovery(options: ConnectionOptions, ctx: MemoryToolsContext) {
             data.items.slice(0, limit).map(async (item) => ({
               session: item.session_id,
               at: item.last_event_at ?? item.created_at,
-              preview: await preview(req, item.session_id, 1).catch(() => null),
+              preview: await preview(req, item.session_id, 1, false).catch(() => null),
             })),
           );
           const end = offset + sessions.length;
           return {
-            status: sessions.some((s) => !s.preview) ? "partial" : "ok",
+            status: sessions.some((s) => s.preview?.seq !== 1) ? "partial" : "ok",
             sessions,
             nextOffset: sessions.length && end < data.total ? end : null,
             caution,
@@ -128,7 +128,7 @@ export function discovery(options: ConnectionOptions, ctx: MemoryToolsContext) {
               at: hit.at,
               role: hit.role,
               ...excerpt(hit.snippet),
-              beginning: await preview(req, hit.session_id, hit.seq).catch(() => null),
+              beginning: await preview(req, hit.session_id, hit.seq, true).catch(() => null),
             })),
           );
           return {

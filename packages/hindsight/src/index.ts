@@ -31,7 +31,6 @@ type Boundary = {
   turn: string;
   key: string | null;
   start: number;
-  count: number;
   fingerprint: string;
 };
 const boundary = defineState<Record<string, Boundary>>("eve-plus.hindsight.turn", () => ({}));
@@ -47,16 +46,18 @@ function mark(ctx: MemoryTurnStartedContext) {
       if (saved?.turn === ctx.turn.id) {
         return saved.key === scope.key ? current : { ...current, [slot]: { ...saved, key: null } };
       }
-      const count = ctx.turn.input.length;
-      const start = ctx.messages.length - count;
+      // In eve 1.28 prepareTurnInput appends one coalesced message after context.
+      // Memory input groups adjacent user rows, including a cancelled predecessor.
+      // Anchor at first recall, never at completion or a later steer.
+      const opening = ctx.turn.input.at(-1);
+      const start = ctx.messages.length - 1;
       return {
         ...current,
         [slot]: {
           turn: ctx.turn.id,
           key: scope.key,
           start,
-          count,
-          fingerprint: digest(JSON.stringify(ctx.turn.input)),
+          fingerprint: opening ? digest(JSON.stringify(opening)) : "",
         },
       };
     });
@@ -73,10 +74,10 @@ function project(ctx: MemoryTurnCompletedContext, options: Options) {
     !marker ||
     marker.turn !== ctx.turn.id ||
     marker.key !== ctx.memory.scope.key ||
-    !marker.count ||
+    !marker.fingerprint ||
     marker.start < 0 ||
-    marker.fingerprint !==
-      digest(JSON.stringify(ctx.messages.slice(marker.start, marker.start + marker.count)))
+    !ctx.messages[marker.start] ||
+    marker.fingerprint !== digest(JSON.stringify(ctx.messages[marker.start]))
   )
     throw Error("Turn boundary unavailable");
   const entries: Entry[] = [];
@@ -88,21 +89,26 @@ function project(ctx: MemoryTurnCompletedContext, options: Options) {
     ctx.session.schedule?.definition ??
     ctx.conversation?.space?.id ??
     ctx.conversation?.channel.kind;
+  const space = ctx.conversation?.space;
+  const slack =
+    space?.id.startsWith("slack:") ||
+    space?.workspaceId?.startsWith("slack:") ||
+    auth.current?.authenticator === "slack-webhook" ||
+    ctx.conversation?.channel.kind === "channel:slack";
   for (const [i, message] of ctx.messages.slice(marker.start).entries()) {
     if (
       message.role === "system" ||
       (message.role === "user" && (message.kind !== "user" || message.metadata?.["eve.imported"]))
     )
       continue;
-    const custom = options.project?.(message, ctx, { opening: i === marker.count - 1 });
+    const custom = options.project?.(message, ctx, { opening: i === 0 });
     if (custom !== undefined) {
       if (custom) entries.push(...(Array.isArray(custom) ? custom : [custom]));
       continue;
     }
     if (message.role === "tool") continue;
     // A Slack message can contain a rendered thread, user profiles and channel guidance.
-    if (message.role === "user" && ctx.conversation?.channel.kind === "channel:slack")
-      throw Error("Channel projection required");
+    if (message.role === "user" && slack) throw Error("Channel projection required");
     const text =
       typeof message.content === "string"
         ? message.content

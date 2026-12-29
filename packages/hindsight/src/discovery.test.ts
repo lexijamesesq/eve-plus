@@ -43,17 +43,25 @@ it("keeps evidence when one preview expires and exposes page boundaries", async 
     at: "2026-05-01T00:00:00Z",
     content: "Rae | note-17 | " + "x".repeat(2100),
   };
+  let expired = false;
   const fetch = vi.fn(async (request: Request) => {
     const url = new URL(request.url);
     const path = url.pathname;
     if (path.endsWith("/sessions"))
-      return Response.json({ items: [{ session_id: session }, { session_id: "lost" }], total: 4 });
+      return Response.json({
+        items: expired
+          ? [{ session_id: session }]
+          : [{ session_id: session }, { session_id: "lost" }],
+        total: 4,
+      });
     if (path.endsWith("/search"))
       return Response.json({
         hits: [{ session_id: session, seq: 2, snippet: "match", role: note.role, at: note.at }],
         more: true,
       });
     if (path.endsWith("/lost/turns")) return Response.json({}, { status: 404 });
+    if (expired)
+      return Response.json({ items: [{ ...note, seq: 7, content: "Withdrawn." }], more: false });
     const from = Number(url.searchParams.get("from_seq"));
     return Response.json({
       items: [{ ...note, seq: from, content: from === 3 ? "Withdrawn." : note.content }],
@@ -76,5 +84,15 @@ it("keeps evidence when one preview expires and exposes page boundaries", async 
   expect(await inspect.execute({ session, from: 3 }, tool)).toMatchObject({
     items: [{ text: "Withdrawn." }],
     nextFrom: null,
+  });
+
+  expired = true;
+  expect(await browse.execute({}, tool)).toMatchObject({
+    status: "partial",
+    sessions: [{ session, preview: { seq: 7, text: "Withdrawn." } }],
+  });
+  expect(await search.execute({ q: "match" }, tool)).toMatchObject({
+    status: "partial",
+    hits: [{ seq: 2, beginning: null }],
   });
 });
