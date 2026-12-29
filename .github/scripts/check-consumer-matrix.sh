@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # check-consumer-matrix.sh <commit_sha> [commit|tags]
 #
-# Run from a checkout of <commit_sha>; no writes outside a temp directory. Installs all four packages from GitHub
+# Run from a checkout of <commit_sha>. Installs the four compatible packages from GitHub
 # next to the exact stable eve build pin with strict peer checking (each runs its own prepare, as a git install does),
 # imports their public APIs and writes to the native stores (consumer-agent/smoke.mjs), then compiles an agent that
 # mounts the knowledge and working slots, the commissioning extension and the microsandbox sandbox
@@ -40,7 +40,11 @@ for PACKAGE_DIR in packages/*/; do
 	if [[ "$REF_MODE" == "tags" ]]; then
 		REF="$(basename "$PACKAGE_DIR")--v$(node -p "require('./$PACKAGE_DIR/package.json').version")"
 	fi
-	PACKAGES+=("$PACKAGE_DIR#$REF")
+	if [[ $PACKAGE_DIR == packages/hindsight ]]; then
+		HISTORY="$PACKAGE_DIR#$REF"
+	else
+		PACKAGES+=("$PACKAGE_DIR#$REF")
+	fi
 done
 
 # Writes a consumer of the agent next to eve $1, depending on the rest of the arguments (<package_dir>#<ref>), and
@@ -101,5 +105,30 @@ elif grep -qF "unmet peer eve" "$EXCLUDED_CONSUMER/install.log"; then
 else
 	cat "$EXCLUDED_CONSUMER/install.log" >&2
 	echo "FAIL eve $EXCLUDED_EVE: the install failed for a reason other than eve's peer range" >&2
+	exit 1
+fi
+
+# The Sessions slot has a different eve peer. Compile the documented binding alone.
+history_consumer() {
+	local consumer
+	consumer="$(mktemp -d "$WORK_ROOT/history.XXXXXX")"
+	cp -R "$SCRIPTS/history-agent/." "$consumer/"
+	node "$SCRIPTS/write-consumer.mjs" "$consumer" "$REPO" "$CONSUMER_PNPM" "$1" "$HISTORY" >/dev/null
+	echo "$consumer"
+}
+
+HISTORY_EVE="$(node -p 'require("./packages/hindsight/package.json").devDependencies.eve')"
+QUICKSTART="$(history_consumer "$HISTORY_EVE")"
+(cd "$QUICKSTART" && pnpm install && pnpm exec eve build)
+echo "PASS hindsight on eve $HISTORY_EVE: the quickstart compiles"
+
+EXCLUDED_CONSUMER="$(history_consumer "$EVE")"
+if (cd "$EXCLUDED_CONSUMER" && pnpm install --lockfile-only) >"$EXCLUDED_CONSUMER/install.log" 2>&1; then
+	echo "FAIL hindsight: strict peers accepted eve $EVE" >&2
+	exit 1
+elif grep -qF "unmet peer eve" "$EXCLUDED_CONSUMER/install.log"; then
+	echo "PASS hindsight: strict peers refuse eve $EVE"
+else
+	cat "$EXCLUDED_CONSUMER/install.log" >&2
 	exit 1
 fi

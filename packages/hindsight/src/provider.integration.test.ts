@@ -1,0 +1,146 @@
+import { defineMemory, type MemoryTurnCompletedContext } from "eve/memory";
+import { byPrincipal } from "eve/memory/scope";
+import type { ToolContext } from "eve/tools";
+import { afterEach, expect, it, vi } from "vitest";
+import { hindsightSessions } from "./index.js";
+
+// The runtime owns this per-session handle. The packaged test exercises actual lifecycle calls.
+vi.mock("eve/context", () => ({
+  defineState: (_name: string, initial: () => unknown) => {
+    let state = initial();
+    return {
+      get: () => state,
+      update: (update: (state: unknown) => unknown) => {
+        state = update(state);
+      },
+    };
+  },
+}));
+afterEach(() => vi.unstubAllGlobals());
+const provider = defineMemory({
+  scope: byPrincipal,
+  provider: hindsightSessions({ apiUrl: "https://history.invalid", apiKey: null }),
+}).provider;
+type Message = MemoryTurnCompletedContext["messages"][number];
+const user = (content: string): Message => ({ role: "user", kind: "user", content });
+const reply = (content: string): Message => ({ role: "assistant", content });
+function context(key: string, id: string, messages: Message[], input = messages.slice(-1)) {
+  return {
+    memory: { slot: "history", scope: { key } },
+    session: { id: "same", auth: { current: { principalId: key } } },
+    abortSignal: new AbortController().signal,
+    turn: { id, input },
+    operationId: id.repeat(300),
+    messages,
+  } as unknown as MemoryTurnCompletedContext;
+}
+const start = provider.recall["turn.started"];
+const capture = provider.capture["turn.completed"];
+it("keeps the first contribution through steering, skips framework data and never reuses an earlier answer", async () => {
+  const writes: Request[] = [];
+  vi.stubGlobal("fetch", async (req: Request) => {
+    writes.push(req);
+    return Response.json({ thoughts: [], checking: false });
+  });
+  const prior: Message[] = [
+    { role: "user", kind: "user", metadata: { "eve.imported": true }, content: "imported" },
+    reply("old"),
+  ];
+  const first = context("blue", "one", [...prior, user("Send")]);
+  expect(start(first)).toBeNull();
+  const steer = context("blue", "one", [
+    ...first.messages,
+    {
+      role: "assistant",
+      content: [
+        { type: "reasoning", text: "private" },
+        { type: "tool-call", toolName: "lookup", toolCallId: "1", input: "secret" },
+      ],
+    },
+    user("Withdraw"),
+  ]);
+  start(steer);
+  const wake: Message = { role: "user", kind: "task.result", content: "internal result" };
+  const settled = context("blue", "one", [...steer.messages, wake, reply("Stopped")], [wake]);
+  await capture(settled);
+  await capture(settled);
+  const silent = context("blue", "two", [...settled.messages, user("Thanks")]);
+  start(silent);
+  await capture({
+    ...silent,
+    messages: [
+      ...silent.messages,
+      {
+        role: "assistant",
+        content: [{ type: "tool-call", toolName: "quiet", toolCallId: "2", input: {} }],
+      },
+    ],
+  });
+  const requests = await Promise.all(writes.map((req) => req.json()));
+  expect(requests).toHaveLength(3);
+  expect(requests[0]).toEqual(requests[1]);
+  expect(requests[0]).toMatchObject({
+    session: { document: false, thoughts: false },
+    turn_end: true,
+    messages: [
+      { content: expect.stringContaining("Send") },
+      { content: expect.stringContaining("Withdraw") },
+      { content: expect.stringContaining("Stopped") },
+    ],
+  });
+  expect(requests[2].messages).toMatchObject([{ content: expect.stringContaining("Thanks") }]);
+  expect(JSON.stringify(requests)).not.toMatch(/secret|private|internal result|old|imported/);
+  for (const message of requests[0].messages) expect(message.id.length).toBeLessThanOrEqual(256);
+});
+it("does not join a changed caller's history or use stale input after a rewrite", async () => {
+  const fetch = vi.fn();
+  vi.stubGlobal("fetch", fetch);
+  const first = context("red", "scope", [user("private")]);
+  start(first);
+  const changed = context("blue", "scope", [...first.messages, user("hello")]);
+  start(changed);
+  await expect(capture(changed)).rejects.toThrow();
+  start(first);
+  await expect(capture(first)).rejects.toThrow();
+  const fresh = context("red", "rewrite", [user("original")]);
+  start(fresh);
+  await expect(capture({ ...fresh, messages: [user("other")] })).rejects.toThrow();
+  expect(fetch).not.toHaveBeenCalled();
+});
+it("binds every read and write to the resolved slot even when both banks use the same session ID", async () => {
+  const store = new Map<string, string>();
+  vi.stubGlobal("fetch", async (req: Request) => {
+    const key = new URL(req.url).pathname.split("/banks/")[1].split("/")[0];
+    if (req.method === "POST") {
+      store.set(key, (await req.json()).messages[0].content);
+      return Response.json({ thoughts: [], checking: false });
+    }
+    const content = store.get(key);
+    const item = { session_id: "same", seq: 1, content, snippet: content, role: "user" };
+    return Response.json({ hits: [item], items: [item], total: 1, more: false });
+  });
+  for (const key of ["red", "blue"]) {
+    const ctx = context(key, key, [user(key + " note")]);
+    start(ctx);
+    await capture(ctx);
+  }
+  for (const key of ["red", "blue"]) {
+    const ctx = context(key, key, []);
+    const tools = await provider.tools(ctx as unknown as Parameters<typeof provider.tools>[0]);
+    const call = { abortSignal: ctx.abortSignal } as ToolContext;
+    for (const result of [
+      await tools.browse.execute({}, call),
+      await tools.search.execute({ q: "note" }, call),
+      await tools.inspect.execute({ session: "same" }, call),
+    ]) {
+      expect(JSON.stringify(result)).toContain(key + " note");
+      expect(JSON.stringify(result)).not.toContain((key === "red" ? "blue" : "red") + " note");
+    }
+  }
+});
+it("does not expose a private service failure to diagnostics", async () => {
+  const ctx = context("blue", "failure", [user("sensitive input")]);
+  start(ctx);
+  vi.stubGlobal("fetch", async () => Response.json({ detail: "sensitive input" }, { status: 503 }));
+  await expect(capture(ctx)).rejects.toThrow(/Hindsight capture failed/);
+});

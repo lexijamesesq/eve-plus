@@ -1,7 +1,7 @@
 // write-consumer.mjs <consumer_dir> <repo> <pnpm> <eve> <package_dir>#<ref>...
 //
 // Writes an empty consumer project that depends on the given packages the way real consumers do: a github: spec with
-// &path: for each, eve at the given version beside its `ai` peer, and better-sqlite3, which the commissioning
+// &path: for each, eve at the given version beside its `ai` peer. The original matrix also needs better-sqlite3, which the commissioning
 // extension keeps external, at the versions the packages pin. It checks peers strictly, denies better-sqlite3's build
 // (its prebuilt binding must load) and allows only each package's own prepare build, keyed to the commit its ref
 // names. A ref is a commit SHA or a release tag, resolved to its own commit on GitHub, so packages released from
@@ -25,13 +25,14 @@ function commitOf(ref) {
   return peeled;
 }
 
-const memory = read("packages/memory");
+const history = entries.length === 1 && entries[0].startsWith("packages/hindsight#");
+const memory = read(history ? "packages/hindsight" : "packages/memory");
 const dependencies = {
   ai: memory.devDependencies.ai,
-  "better-sqlite3": memory.dependencies["better-sqlite3"],
+  ...(!history && { "better-sqlite3": memory.dependencies["better-sqlite3"] }),
   eve,
 };
-const builds = { "better-sqlite3": false };
+const builds = history ? {} : { "better-sqlite3": false };
 const names = [];
 for (const entry of entries) {
   const [packageDir, ref] = entry.split("#");

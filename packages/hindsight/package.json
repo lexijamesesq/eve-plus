@@ -1,0 +1,56 @@
+{
+  "name": "@eve-plus/hindsight",
+  "version": "0.1.0",
+  "description": "Search and read past conversations through an eve memory slot backed by Hindsight Sessions.",
+  "license": "MIT",
+  "keywords": [
+    "eve",
+    "memory-provider",
+    "hindsight"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/lexijamesesq/eve-plus.git",
+    "directory": "packages/hindsight"
+  },
+  "homepage": "https://github.com/lexijamesesq/eve-plus/tree/main/packages/hindsight#readme",
+  "bugs": {
+    "url": "https://github.com/lexijamesesq/eve-plus/issues"
+  },
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepare": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.check.json && tsc -p tsconfig.build.json",
+    "test": "pnpm run test:unit && pnpm run test:integration",
+    "test:unit": "vitest run --config vitest.unit.config.ts",
+    "test:integration": "vitest run --config vitest.integration.config.ts"
+  },
+  "dependencies": {
+    "@vectorize-io/hindsight-client": "1.4.1",
+    "@vectorize-io/hindsight-eve": "0.4.0",
+    "zod": "^4.6.5"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "eve": "1.28.0",
+    "typescript": "^5.0.0",
+    "vitest": "4.1.10",
+    "ai": "7.1.20"
+  },
+  "peerDependencies": {
+    "eve": "1.28.0"
+  },
+  "engines": {
+    "node": ">=24"
+  }
+}

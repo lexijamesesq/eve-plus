@@ -2,8 +2,8 @@
 # check-consumer-install.sh <commit_sha> [commit|tags]
 #
 # For each package under packages/, installs it from GitHub in an empty consumer project and requires every export
-# to exist and load (see write-consumer.mjs and resolve-exports.mjs). Then check-consumer-matrix.sh installs all four
-# beside the pinned stable eve and compiles an agent. The default checks the given commit. Run with `tags` from the
+# to exist and load (see write-consumer.mjs and resolve-exports.mjs). Then check-consumer-matrix.sh installs compatible groups
+# beside their pinned eve and compiles an agent. The default checks the given commit. Run with `tags` from the
 # release checkout to check each package at the annotated tag for its version. Writes only to temporary directories.
 set -euo pipefail
 
@@ -54,7 +54,7 @@ for PACKAGE_DIR in packages/*/; do
 	fi
 done
 
-# All four together through to a compiled agent.
+# Each compatible group through to a compiled agent.
 bash "$SCRIPTS/check-consumer-matrix.sh" "$SHA" "$REF_MODE" || FAILED=1
 
 exit "$FAILED"
