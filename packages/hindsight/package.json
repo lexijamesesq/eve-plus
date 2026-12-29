@@ -1,6 +1,6 @@
 {
   "name": "@eve-plus/hindsight",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Search and read past conversations through an eve memory slot backed by Hindsight Sessions.",
   "license": "MIT",
   "keywords": [
@@ -25,6 +25,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./thoughts": {
+      "types": "./dist/thoughts.d.ts",
+      "import": "./dist/thoughts.js"
     }
   },
   "scripts": {

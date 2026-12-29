@@ -1,13 +1,18 @@
 import { setTimeout as wait } from "node:timers/promises";
 import { slackModelTurn } from "eve/channels/slack";
+import { getCurrentAuth } from "eve/context";
+import type { HarnessCallContext } from "eve/experimental/harness";
 import { defineMemory, type MemoryTurnCompletedContext } from "eve/memory";
+import { inMemory, MemoryDocumentConflictError } from "eve/memory/file";
 import { byPrincipal } from "eve/memory/scope";
 import type { ToolContext } from "eve/tools";
 import { afterEach, expect, it, vi } from "vitest";
 import { hindsightSessions } from "./index.js";
+import { hindsightWithThoughts } from "./thoughts.js";
 
 // The runtime owns this per-session handle. The packaged test exercises actual lifecycle calls.
 vi.mock("eve/context", () => ({
+  getCurrentAuth: vi.fn(),
   defineState: (_name: string, initial: () => unknown) => {
     let state = initial();
     return {
@@ -514,4 +519,300 @@ it("keeps quoted context intact but excludes framework text from recall and capt
   expect(JSON.stringify(bodies)).not.toContain("internal");
   expect(bodies[1].query).toBe(quote);
   expect(bodies[2].messages).toMatchObject([{ content: "blue | " + quote }]);
+});
+
+it("recovers a dropped recall, accepts unscored results and does not cool down the next turn", async () => {
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  const send = vi
+    .fn<() => Promise<Response>>()
+    .mockRejectedValueOnce(new TypeError("stale socket"))
+    .mockResolvedValueOnce(Response.json({ results: [{ id: "a", text: "Carry a spare" }] }))
+    .mockResolvedValueOnce(Response.json({ detail: "private failure" }, { status: 403 }))
+    .mockResolvedValueOnce(Response.json({ results: [{ id: "b", text: "Replaced the spare" }] }));
+  vi.stubGlobal("fetch", send);
+  const recall = hindsightSessions({ apiUrl: "https://history.invalid", recall: true }).recall[
+    "turn.started"
+  ];
+  const read = (id: string) => recall(context("blue", id, [user("Equipment")]));
+  expect(await read("one")).toMatchObject({
+    messages: [{ content: expect.stringContaining("Carry a spare") }],
+  });
+  expect(await read("two")).toBeNull();
+  expect(error.mock.calls).toEqual([["Hindsight recall unavailable"]]);
+  expect(await read("three")).toMatchObject({
+    messages: [{ content: expect.stringContaining("Replaced the spare") }],
+  });
+  expect(send).toHaveBeenCalledTimes(4);
+  error.mockRestore();
+});
+
+it("sends neither recalled context nor attachment bodies, including when the peer quotes a notice", async () => {
+  const writes: Request[] = [];
+  vi.stubGlobal("fetch", async (req: Request) => {
+    writes.push(req);
+    return Response.json({ thoughts: [], checking: false });
+  });
+  const messages: Message[] = [
+    {
+      role: "user",
+      kind: "user",
+      content: [
+        { type: "text", text: "The original says [Tasks] keep the corrected reading." },
+        {
+          type: "file",
+          filename: "notes",
+          mediaType: "text/plain",
+          data: { type: "text", text: "private file" },
+        },
+      ],
+    },
+  ];
+  const ctx = context("blue", "notice-quote", messages);
+  start(ctx);
+  await capture({
+    ...ctx,
+    messages: [
+      ...messages,
+      { role: "user", kind: "memory.load", content: "private memory" },
+      { role: "user", kind: "context.state", content: "private thought" },
+      reply("OK"),
+    ],
+  });
+  const body = await writes[0].json();
+  expect(body.messages).toMatchObject([
+    { content: "blue | The original says [Tasks] keep the corrected reading." },
+    { content: "assistant | OK" },
+  ]);
+  expect(JSON.stringify(body)).not.toContain("private");
+});
+
+it.each([401, 403, 404, 503])(
+  "holds HTTP %i only for the same tenant, destination and scope across sessions",
+  async (status) => {
+    const backend = inMemory();
+    const write = vi.spyOn(backend, "write");
+    const warn = vi.spyOn(console, "error").mockImplementation(() => {});
+    const recovery = { backend, tenant: "primary", maxAgeMs: 60_000 };
+    const opts = { recovery, apiUrl: "https://history.invalid", apiKey: "old-test-key" };
+    const writes: { url: string; auth: string | null; body: string }[] = [];
+    let healthy = false;
+    vi.stubGlobal("fetch", async (req: Request) => {
+      writes.push({ url: req.url, auth: req.headers.get("authorization"), body: await req.text() });
+      return healthy
+        ? Response.json({ thoughts: [], checking: false })
+        : Response.json({ detail: "sensitive" }, { status });
+    });
+    const slot = hindsightSessions(opts);
+    const ctx = context("blue", "failed", [user("withheld correction")]);
+    await slot.recall["turn.started"](ctx);
+    await slot.capture["turn.completed"](ctx);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(write.mock.calls[0][0].content).not.toMatch(/old-test-key|https:|sensitive/);
+    expect(warn.mock.calls.flat().join(" ")).toMatch(/^Hindsight capture pending/);
+    const original = writes[0];
+    expect(JSON.parse(original.body).messages[0].timestamp).toMatch(/Z$/);
+    const count = writes.length;
+    healthy = true;
+    const next = {
+      ...ctx,
+      session: { ...ctx.session, id: "replacement" },
+      turn: { ...ctx.turn, id: "new" },
+    };
+    await slot.recall["turn.started"](context("other", "b", [user("another")]));
+    await hindsightSessions({ ...opts, apiUrl: "https://elsewhere.invalid" }).recall[
+      "turn.started"
+    ]({ ...next, turn: { ...next.turn, id: "changed-url" } });
+    await hindsightSessions({ ...opts, recovery: { ...recovery, tenant: "second" } }).recall[
+      "turn.started"
+    ]({ ...next, turn: { ...next.turn, id: "changed-tenant" } });
+    expect(writes).toHaveLength(count);
+    const replacement = hindsightSessions({ ...opts, apiKey: "rotated-test-key" });
+    await replacement.recall["turn.started"](next);
+    await replacement.recall["turn.started"]({
+      ...next,
+      turn: { ...next.turn, id: "after-drain" },
+    });
+    expect(writes.slice(count)).toEqual([{ ...original, auth: "Bearer rotated-test-key" }]);
+    expect(write.mock.calls.at(-1)?.[0].content).toBe("[]");
+    warn.mockRestore();
+  },
+);
+
+it("prunes expired batches without resending them, even after a longer retention setting", async () => {
+  const backend = inMemory();
+  const write = vi.spyOn(backend, "write");
+  const warn = vi.spyOn(console, "error").mockImplementation(() => {});
+  const options = {
+    apiUrl: "https://history.invalid",
+    recovery: { backend, tenant: "service", maxAgeMs: 1000 },
+  };
+  const slot = hindsightSessions(options);
+  const send = vi.fn(async () => Response.json({}, { status: 401 }));
+  vi.stubGlobal("fetch", send);
+  const ctx = context("blue", "expired", [user("do not revive")]);
+  await slot.recall["turn.started"](ctx);
+  await slot.capture["turn.completed"](ctx);
+  const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 2000);
+  try {
+    options.recovery.maxAgeMs = 10000;
+    await hindsightSessions(options).recall["turn.started"](context("blue", "new", [user("new")]));
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(write.mock.calls.map(([input]) => input.content)).toEqual([
+      expect.stringContaining("do not revive"),
+      "[]",
+    ]);
+  } finally {
+    now.mockRestore();
+    warn.mockRestore();
+  }
+});
+
+it("keeps a concurrent pending save when clearing an acknowledged batch", async () => {
+  const backend = inMemory();
+  const warn = vi.spyOn(console, "error").mockImplementation(() => {});
+  const slot = hindsightSessions({
+    apiUrl: "https://history.invalid",
+    recovery: { backend, tenant: "one", maxAgeMs: 60000 },
+  });
+  const send = vi.fn(async () => Response.json({}, { status: 401 }));
+  vi.stubGlobal("fetch", send);
+  const first = context("blue", "early", [user("a")]);
+  await slot.recall["turn.started"](first);
+  await slot.capture["turn.completed"](first);
+  const write = backend.write;
+  const race = vi.spyOn(backend, "write").mockImplementationOnce(async (input) => {
+    const previous = await backend.read(input);
+    const [original] = JSON.parse(previous!.content);
+    await write({
+      ...input,
+      content: JSON.stringify([original, { ...original, id: "another", session: "other" }]),
+    });
+    throw new MemoryDocumentConflictError(input.key);
+  });
+  send.mockImplementation(async () => Response.json({ thoughts: [], checking: false }));
+  await slot.recall["turn.started"](context("blue", "later", [user("b")]));
+  expect(JSON.parse(race.mock.calls.at(-1)![0].content)).toMatchObject([{ session: "other" }]);
+  expect(send).toHaveBeenCalledTimes(2);
+  warn.mockRestore();
+});
+
+it("keeps a hint available after a failed model call and never hands it to another caller", async () => {
+  const { provider: slot, harness } = hindsightWithThoughts({
+    slot: "history",
+    apiUrl: "https://history.invalid",
+    apiKey: null,
+  });
+  const writes: Request[] = [];
+  vi.stubGlobal("fetch", async (req: Request) => {
+    writes.push(req);
+    return Response.json({
+      thoughts: [{ seq: 4, number: 19, text: "Check the date" }],
+      checking: false,
+    });
+  });
+  const ctx = context("blue", "active", [user("Review my report")]);
+  const step = {
+    turnId: ctx.turn.id,
+    sessionId: ctx.session.id,
+    purpose: "turn",
+    request: { tools: { history__browse: {} }, messages: [] },
+  } as unknown as HarnessCallContext;
+  const call = harness.layers[0].call;
+  if (!call) throw Error("Missing call stage");
+  await slot.recall["turn.started"](ctx);
+  await slot.recall["turn.started"](ctx);
+  vi.mocked(getCurrentAuth).mockReturnValue(context("red", "other", []).session.auth.current);
+  expect(await call(step, async (override) => override)).toBeUndefined();
+  expect(writes).toHaveLength(1);
+  vi.mocked(getCurrentAuth).mockReturnValue(ctx.session.auth.current);
+  await expect(
+    call(step, async () => {
+      throw Error("Model interrupted");
+    }),
+  ).rejects.toThrow("Model interrupted");
+  const request = await call(step, async (override) => override);
+  expect(request?.messages).toMatchObject([
+    { role: "user", content: expect.stringContaining("thought #19") },
+  ]);
+  await slot.capture["turn.completed"]({ ...ctx, messages: [...ctx.messages, reply("Reviewed.")] });
+  const bodies = await Promise.all(writes.map((r) => r.json()));
+  expect(bodies.map((b) => b.acked_thought)).toEqual([undefined, undefined, undefined, 4]);
+  expect(bodies.flatMap((b) => b.messages)).toMatchObject([
+    { content: "blue | Review my report" },
+    { content: "assistant | Reviewed." },
+  ]);
+  expect(JSON.stringify(bodies)).not.toContain("Check the date");
+});
+
+it("rejects a completed-turn projection before transmitting any live input", () => {
+  const options = { slot: "history", project: () => null };
+  expect(() => hindsightWithThoughts(options)).toThrow(/standard projection/);
+});
+
+it("reports a redacted gap rather than writing an oversized pending document", async () => {
+  const backend = inMemory();
+  const write = vi.spyOn(backend, "write");
+  const warn = vi.spyOn(console, "error").mockImplementation(() => {});
+  const slot = hindsightSessions({
+    apiUrl: "https://history.invalid",
+    recovery: { backend, tenant: "blue", maxAgeMs: 60000 },
+  });
+  vi.stubGlobal("fetch", async () => Response.json({}, { status: 403 }));
+  const ctx = context("blue", "large", [user("sensitive".repeat(60000))]);
+  await slot.recall["turn.started"](ctx);
+  await expect(slot.capture["turn.completed"](ctx)).rejects.toThrow(
+    /^Hindsight capture failed \(append, operation [a-f0-9]{16}\)$/,
+  );
+  expect(write).not.toHaveBeenCalled();
+  expect(warn.mock.calls).toEqual([["Hindsight pending storage unavailable"]]);
+  warn.mockRestore();
+});
+
+it("keeps only text from an inline selected result, even next to file and reasoning parts", async () => {
+  const slot = hindsightSessions({ apiUrl: "https://history.invalid", includeTools: ["check"] });
+  const writes: Request[] = [];
+  vi.stubGlobal("fetch", async (req: Request) => {
+    writes.push(req);
+    return Response.json({ thoughts: [], checking: false });
+  });
+  const ctx = context("blue", "inline", [user("Check the date")]);
+  await slot.recall["turn.started"](ctx);
+  await slot.capture["turn.completed"]({
+    ...ctx,
+    messages: [
+      ...ctx.messages,
+      {
+        role: "assistant",
+        content: [
+          { type: "reasoning", text: "internal" },
+          {
+            type: "tool-call",
+            toolName: "check",
+            toolCallId: "x",
+            input: { month: 11 },
+            providerExecuted: true,
+          },
+          {
+            type: "tool-result",
+            toolName: "check",
+            toolCallId: "x",
+            output: {
+              type: "content",
+              value: [
+                { type: "file-data", mediaType: "text/plain", data: "private" },
+                { type: "text", text: "Correction: December." },
+              ],
+            },
+          },
+        ],
+      },
+    ],
+  });
+  const body = await writes[0].json();
+  expect(body.messages).toMatchObject([
+    { role: "user" },
+    { role: "assistant", tool_calls: [{ id: "x" }] },
+    { role: "tool", tool_call_id: "x", content: "Correction: December." },
+  ]);
+  expect(JSON.stringify(body)).not.toMatch(/private|internal/);
 });
