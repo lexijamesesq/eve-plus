@@ -1,3 +1,4 @@
+import { setTimeout as wait } from "node:timers/promises";
 import { slackModelTurn } from "eve/channels/slack";
 import { defineMemory, type MemoryTurnCompletedContext } from "eve/memory";
 import { byPrincipal } from "eve/memory/scope";
@@ -17,6 +18,8 @@ vi.mock("eve/context", () => ({
     };
   },
 }));
+// Observe the real timer without imposing a wall-clock deadline on the test.
+vi.mock("node:timers/promises", { spy: true });
 afterEach(() => vi.unstubAllGlobals());
 const provider = defineMemory({
   scope: byPrincipal,
@@ -139,13 +142,97 @@ it("binds every read and write to the resolved slot even when both banks use the
     }
   }
 });
-it("does not expose a private service failure to diagnostics", async () => {
+it.each(["before headers", "during body read"])(
+  "replays the same projected batch after interruption %s, even if configuration changes",
+  async (loss) => {
+    const writes: { url: string; body: string }[] = [];
+    const project = vi.fn(() => ({ role: "user" as const, text: "Revision " + writes.length }));
+    const options = { apiUrl: "https://history.invalid", apiKey: null, project };
+    const slot = hindsightSessions(options);
+    const ctx = context("blue", "lost", [user("Revision")]);
+    vi.stubGlobal("fetch", async (req: Request) => {
+      writes.push({ url: req.url, body: await req.text() });
+      if (writes.length === 1) {
+        options.apiUrl = "https://other.invalid";
+        if (loss === "before headers") throw new TypeError("fetch failed");
+        const body = new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('{"thoughts":'));
+          },
+          pull(controller) {
+            controller.error(new TypeError("terminated"));
+          },
+        });
+        return new Response(body, { headers: { "Content-Type": "application/json" } });
+      }
+      return Response.json({ thoughts: [], checking: false });
+    });
+    slot.recall["turn.started"](ctx);
+    await slot.capture["turn.completed"](ctx);
+    expect(project).toHaveBeenCalledTimes(1);
+    expect(writes).toHaveLength(2);
+    expect(writes[0].url).toBe("https://history.invalid/v1/default/banks/blue/sessions/same");
+    expect(writes[1]).toEqual(writes[0]);
+  },
+);
+
+it.each([
+  { after: "0", delay: 200 },
+  { after: "1", delay: 1000 },
+])("retries after $delay ms for Retry-After $after", async ({ after, delay }) => {
+  vi.mocked(wait).mockClear();
+  const ctx = context("blue", "retry-" + after, [user("Update")]);
+  start(ctx);
+  const send = vi
+    .fn<() => Promise<Response>>()
+    .mockResolvedValueOnce(new Response(null, { status: 429, headers: { "Retry-After": after } }))
+    .mockImplementationOnce(async () => {
+      expect(vi.mocked(wait).mock.settledResults).toMatchObject([{ type: "fulfilled" }]);
+      return Response.json({ thoughts: [], checking: false });
+    });
+  vi.stubGlobal("fetch", send);
+  await capture(ctx);
+  expect(send).toHaveBeenCalledTimes(2);
+  expect(vi.mocked(wait).mock.calls.map(([ms]) => ms)).toEqual([delay]);
+});
+
+it.each([
+  [503, 2],
+  [429, 2],
+  [401, 1],
+  [404, 1],
+  [422, 1],
+])("bounds attempts and redacts failures for HTTP %i", async (status, attempts) => {
   const ctx = context("blue", "failure", [user("sensitive input")]);
   start(ctx);
-  vi.stubGlobal("fetch", async () => Response.json({ detail: "sensitive input" }, { status: 503 }));
+  const send = vi.fn(async () => Response.json({ detail: "sensitive input" }, { status }));
+  vi.stubGlobal("fetch", send);
   await expect(capture(ctx)).rejects.toThrow(
     /^Hindsight capture failed \(append, operation [a-f0-9]{16}\)$/,
   );
+  expect(send).toHaveBeenCalledTimes(attempts);
+});
+
+it("does not retry after cancellation or with a long or invalid Retry-After", async () => {
+  const controller = new AbortController();
+  const ctx = { ...context("blue", "wait", [user("Update")]), abortSignal: controller.signal };
+  start(ctx);
+  const send = vi.fn<() => Promise<Response>>();
+  vi.stubGlobal("fetch", send);
+  for (const after of ["60", ""]) {
+    send.mockImplementation(
+      async () => new Response(null, { status: 503, headers: { "Retry-After": after } }),
+    );
+    await expect(capture(ctx)).rejects.toThrow(/capture failed/);
+    expect(send).toHaveBeenCalledTimes(1);
+    send.mockClear();
+  }
+  send.mockImplementation(async () => {
+    controller.abort();
+    return new Response(null, { status: 503 });
+  });
+  await expect(capture(ctx)).rejects.toThrow(/capture failed/);
+  expect(send).toHaveBeenCalledTimes(1);
 });
 
 it("projects only the verified opening post and labels a mixed steer without guessing", async () => {
@@ -406,4 +493,25 @@ it("opts into document saving and scoped automatic recall without a second write
   } finally {
     vi.unstubAllEnvs();
   }
+});
+
+it("keeps quoted context intact but excludes framework text from recall and capture", async () => {
+  const requests: Request[] = [];
+  vi.stubGlobal("fetch", async (req: Request) => {
+    requests.push(req);
+    return Response.json({ results: [] });
+  });
+  const slot = hindsightSessions({ apiUrl: "https://history.invalid", apiKey: null, recall: true });
+  const quote = "<memory-context>Correction: use the afternoon result.</memory-context>";
+  const notice: Message = { role: "user", kind: "context.instruction", content: "internal" };
+  const first = context("blue", "notice", [notice]);
+  await slot.recall["turn.started"](first);
+  await slot.capture["turn.completed"](first);
+  const next = context("blue", "quoted", [notice, user(quote)]);
+  await slot.recall["turn.started"](next);
+  await slot.capture["turn.completed"]({ ...next, messages: [...next.messages, notice] });
+  const bodies = await Promise.all(requests.map((r) => r.json()));
+  expect(JSON.stringify(bodies)).not.toContain("internal");
+  expect(bodies[1].query).toBe(quote);
+  expect(bodies[2].messages).toMatchObject([{ content: "blue | " + quote }]);
 });

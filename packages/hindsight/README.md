@@ -11,7 +11,7 @@ Install from the release tag with pnpm. The package builds its JavaScript and
 declarations from source during Git preparation.
 
 ```sh
-pnpm add 'github:lexijamesesq/eve-plus#hindsight--v0.1.0&path:packages/hindsight'
+pnpm add 'github:lexijamesesq/eve-plus#hindsight--v0.1.1&path:packages/hindsight'
 ```
 
 For pnpm installations that require approval, review the tag's commit and allow
@@ -87,7 +87,7 @@ A search can miss a correction in the middle. Inspect the source session.
 
 ## Choose what to retain
 
-The slot appends once after a successful turn. It keeps ordinary user and
+The slot sends one batch after a successful turn. It keeps ordinary user and
 assistant text, including incoming peer messages. Labels use the caller
 identity and available channel, space or schedule. They identify context.
 A hook can inherit a caller, and a steer can mix speakers. Neither the caller
@@ -138,6 +138,10 @@ provider: hindsightSessions({
   and 1,024 tokens, or supply the options above. At turn start the provider
   queries the same bank and uses the official eve integration's memory
   format. The query uses the latest input, which can include channel context.
+  For a framework or imported row, it uses the integration's default query
+  for preferences and working context. Sessions capture preserves quoted
+  text. For the recall query, the official helper normalizes whitespace
+  and truncates the text to at most 2,000 characters.
   Recall can read existing knowledge with document saving off. It adds a
   request and model context. Background thoughts stay off in all modes.
 - Choose graph-assisted retrieval and observation generation through
@@ -163,13 +167,23 @@ and opaque operation reference without suppressing the answer. Hindsight
 1.4.1 accepts up to 500 messages per append and keeps at most 100,000
 characters of each message's content, including labels.
 
-Requests have an eight-second deadline and honor cancellation. Missing
+Capture retries the same Sessions batch once after a fetch interruption
+or HTTP 408, 429, 500, 502, 503 or 504. Both attempts share one eight-second
+deadline and honor cancellation. The usual delay is 200 ms. A one-second
+`Retry-After` raises it to one second. Longer or unrecognized delays stop
+the retry. There is no queue or fallback destination.
+
+If the first write succeeded but its response was lost, Hindsight 1.4.1
+recognizes the same message IDs in that bank and session. This protection
+lasts only while the server remembers those IDs. A late replay can restore
+expired text.
+
+Reads have an eight-second deadline and honor cancellation. Missing
 previews and sequence gaps can yield partial results. A missing session
 or bank is different from a successful empty search. A 404 can also mean
 the server has Sessions disabled. History cannot certify completeness.
 
 Ending or clearing an eve session leaves Hindsight data intact. Turn expiry
-can leave session metadata. Stable message IDs protect retries only while the
-server remembers them. A late replay can restore expired text. Deleting a
-Session does not remove its document. Delete derived documents separately
-and verify pending work, facts, observations, logs and backups.
+can leave session metadata. Deleting a Session does not remove its document.
+Delete derived documents separately and verify pending work, facts,
+observations, logs and backups.
