@@ -10,11 +10,12 @@ notion_knowledge: "collection://4185f53f-7dbc-8191-8727-000b55ab0c71"
 
 # eve-plus
 
-A pnpm workspace of four packages that add to a self-hosted eve agent what eve does not ship. Each is built on eve's public extension points and is installed by an agent project from a release tag in this repository. Nothing here is specific to one deployment.
+A pnpm workspace of five packages that add to a self-hosted eve agent what eve does not ship. Each is built on eve's public extension points and is installed by an agent project from a release tag in this repository. Nothing here is specific to one deployment.
 
 | Package | What it is |
 | ------- | ---------- |
 | `@eve-plus/memory` | A memory provider: an ontology over an embedded SQLite graph that the agent shapes and validates itself. |
+| `@eve-plus/hindsight` | Browse, search and read conversation history in Hindsight Sessions on eve 1.28.0. |
 | `@eve-plus/working` | A working-memory provider: open loops, standing orders and notes, in front of the agent every turn. |
 | `@eve-plus/sandbox-microsandbox` | A sandbox provider: one microVM per session, deny-all by default. |
 | `@eve-plus/commissioning` | Lets an agent hand software work to a worker, answer its questions and decide its proposals. Ships a Cyrus connector. |
@@ -56,7 +57,7 @@ pnpm install
 ```bash
 pnpm run build       # builds every package
 pnpm run typecheck   # type-checks every package
-pnpm run test        # each package's tests; memory, working and commissioning run unit then integration
+pnpm run test        # each package's tests; memory, working, hindsight and commissioning run unit then integration
 ```
 
 There is no lint script. Linting and formatting run through the pre-commit hooks (Biome, ruff, shellcheck, shfmt, yamllint, markdownlint, actionlint, zizmor, gitleaks). `@eve-plus/memory` also has `pnpm run mutate` for its mutation run.
@@ -67,7 +68,7 @@ The sandbox package's real-VM proof, `packages/sandbox-microsandbox/integration/
 
 `.github/workflows/ci.yml` is the only workflow.
 
-- On a pull request it calls the shared estate workflow, then, for a change classified as functional, runs package validation: `.github/scripts/check-consumer-install.sh` installs each package from GitHub the way a consumer does and resolves every export, and `.github/scripts/check-consumer-matrix.sh` installs all four packages into one agent on the pinned stable eve version and compiles it.
+- On a pull request it calls the shared estate workflow, then, for a change classified as functional, runs package validation: `.github/scripts/check-consumer-install.sh` installs each package from GitHub the way a consumer does and resolves every export, and `.github/scripts/check-consumer-matrix.sh` compiles the original four packages together and the Hindsight quickstart separately.
 - On a push to `main` it tags releases (below).
 
 CI does not run `pnpm run test`; run it locally before pushing.
@@ -76,7 +77,7 @@ CI does not run `pnpm run test`; run it locally before pushing.
 
 - **A release is a version bump.** Raise `version` in the package's `package.json` in the same pull request as the change. On merge, CI cuts the tag `<package>--v<version>` and a GitHub Release for any version not yet tagged. Never tag by hand. A pre-push hook checks each package's version.
 - **Packages are installed by tag, not from npm:** `github:lexijamesesq/eve-plus#<package>--v<version>&path:packages/<package>`.
-- **Stable eve compatibility.** All four packages declare `~1.0.1` and pin development eve to `1.0.1`. The peer range admits later 1.0 patches. The consumer check exercises the exact pinned version. Review and test a patch before adopting it. A compatible patch in the existing range needs no package release. Changing the supported range requires the maintainer’s decision.
+- **Stable eve compatibility.** Hindsight pins eve 1.28.0. The four original packages declare `~1.0.1` and pin development eve to `1.0.1`. The peer range admits later 1.0 patches. The consumer check exercises the exact pinned version. Review and test a patch before adopting it. A compatible patch in the existing range needs no package release. Changing the supported range requires the maintainer’s decision.
 - `@eve-plus/commissioning` builds with `eve extension build` on eve 1.0.1, the lowest version the peer range admits. eve refuses an extension built by a newer version than the running eve. Keep the build pin at the floor while that floor is supported.
 
 ## Key Files

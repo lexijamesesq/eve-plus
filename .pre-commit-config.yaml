@@ -29,6 +29,10 @@ repos:
         alias: working-version
         args: [package, packages/working, working]
         stages: [pre-push]
+      - id: release-version
+        alias: hindsight-version
+        args: [package, packages/hindsight, hindsight]
+        stages: [pre-push]
       - id: house-code
         stages: [pre-commit]
       - id: vale-self-narration
