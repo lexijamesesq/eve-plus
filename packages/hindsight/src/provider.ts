@@ -268,7 +268,7 @@ async function begin(ctx: MemoryTurnStartedContext, options: Options, live: bool
       if (!ctx.abortSignal.aborted) console.error("Hindsight recovery unavailable");
     }
   }
-  if (live) {
+  if (live && !ctx.session.auth.steeredBy?.length) {
     try {
       const slot = ctx.memory.slot;
       const marker = boundary.get()[slot];

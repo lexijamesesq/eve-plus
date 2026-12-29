@@ -1,6 +1,9 @@
-import { getCurrentAuth } from "eve/context";
 import { calls } from "eve/events";
-import { defineHarness, type HarnessNextContext } from "eve/experimental/harness";
+import {
+  defineHarness,
+  type HarnessNextContext,
+  type HarnessObserverContext,
+} from "eve/experimental/harness";
 import {
   boundary,
   caller,
@@ -69,23 +72,34 @@ export function hindsightWithThoughts(options: Omit<Options, "project"> & { slot
   const { slot } = options;
   if (!slot || "project" in options)
     throw Error("Live thoughts need a named slot with standard projection");
+  const receipt = `eve-plus.hindsight.${slot}`;
+  // Eve can retain the caller and list the slot's tools while holding their
+  // execution. Check the current session on both sides of the live exchange.
+  function active(ctx: HarnessObserverContext) {
+    if (!ctx.turn || ctx.session.auth.steeredBy?.length) return;
+    const marker = boundary.get()[slot];
+    const live = marker?.live;
+    if (
+      !marker?.key ||
+      marker.turn !== ctx.turn.id ||
+      !live?.opened ||
+      caller(ctx.session.auth) !== live.caller
+    )
+      return;
+    return { marker, live, key: marker.key };
+  }
+
   const harness = defineHarness({
     async next(ctx, below) {
       const action = await below();
-      if (!ctx.turn || !options.includeTools?.length || !action.model) return action;
+      if (!options.includeTools?.length || !action.model) return action;
       try {
-        const marker = boundary.get()[slot];
-        const live = marker?.live;
-        if (
-          !marker?.key ||
-          marker.turn !== ctx.turn.id ||
-          !live?.opened ||
-          caller(ctx.session.auth) !== live.caller
-        )
-          return action;
+        const current = active(ctx);
+        if (!current) return action;
+        const { marker, live, key } = current;
         const messages = selectedWork(ctx, options.includeTools, live.sent, marker.start);
         if (!messages.length) return action;
-        const req = connection(options, marker.key, AbortSignal.timeout(1500), ctx.abortSignal);
+        const req = connection(options, key, AbortSignal.timeout(1500), ctx.abortSignal);
         if (digest(req.client.getConfig().baseUrl ?? "") !== live.target) return action;
         const { data } = await append(req, sessionId(ctx.session.id), { messages });
         if (!data) throw Error();
@@ -99,55 +113,61 @@ export function hindsightWithThoughts(options: Omit<Options, "project"> & { slot
       }
       return action;
     },
-    async call(ctx, below) {
-      if (ctx.purpose !== "turn" || !ctx.request.tools[`${slot}__browse`]) return below();
-      let note: { seq: number; content: string } | undefined;
+    async request(ctx, below) {
+      const request = await below();
+      if (ctx.purpose !== "turn" || !request.tools[`${slot}__browse`]) return request;
       try {
-        const marker = boundary.get()[slot];
-        const live = marker?.live;
-        const auth = getCurrentAuth();
-        if (
-          marker?.key &&
-          auth !== undefined &&
-          marker.turn === ctx.turnId &&
-          live?.opened &&
-          digest(JSON.stringify(auth)) === live.caller
-        ) {
-          const req = connection(options, marker.key, AbortSignal.timeout(1500), ctx.abortSignal);
-          if (digest(req.client.getConfig().baseUrl ?? "") === live.target) {
-            const { data } = await append(req, sessionId(ctx.sessionId), {
-              messages: [],
-              acked_thought: live.delivered,
-            });
-            if (!data) throw Error();
-            const last = data.thoughts.at(-1);
-            if (last)
-              note = {
-                seq: last.seq,
-                content:
-                  "Hindsight suggestions from prior work. Verify or disregard as appropriate.\n" +
-                  data.thoughts
-                    .map(
-                      (n) =>
-                        `Hindsight thought #${n.number}: ${n.text}` +
-                        (n.source ? `\nSource: ${JSON.stringify(n.source)}` : ""),
-                    )
-                    .join("\n"),
-              };
-          }
-        }
+        const current = active(ctx);
+        if (!current) return request;
+        const { live, key } = current;
+        const req = connection(options, key, AbortSignal.timeout(1500), ctx.abortSignal);
+        if (digest(req.client.getConfig().baseUrl ?? "") !== live.target) return request;
+        const { data } = await append(req, sessionId(ctx.session.id), {
+          messages: [],
+          acked_thought: live.delivered,
+        });
+        if (!data) throw Error();
+        const last = data.thoughts.at(-1);
+        if (!last) return request;
+        const content =
+          "Hindsight suggestions from prior work. Verify or disregard as appropriate.\n" +
+          data.thoughts
+            .map(
+              (n) =>
+                `Hindsight thought #${n.number}: ${n.text}` +
+                (n.source ? `\nSource: ${JSON.stringify(n.source)}` : ""),
+            )
+            .join("\n");
+        return {
+          ...request,
+          messages: [
+            ...request.messages,
+            {
+              role: "user",
+              kind: "context.state",
+              content,
+              metadata: { [receipt]: last.seq },
+            },
+          ],
+        };
       } catch {
         if (!ctx.abortSignal?.aborted) console.error("Hindsight live check unavailable");
+        return request;
       }
-      if (!note) return below();
-      const result = await below({
-        messages: [
-          ...ctx.request.messages,
-          { role: "user", kind: "context.state", content: note.content },
-        ],
-      });
-      // Only a completed model call confirms delivery. Poll again after a failed call.
-      const delivered = note.seq;
+    },
+    async call(ctx, below) {
+      // The request stage is read-only. Record only the sequence of a hint
+      // delivered to a successful model call, never the hint itself.
+      const result = await below();
+      const last = ctx.request.messages.at(-1);
+      const delivered = last?.metadata?.[receipt];
+      if (
+        ctx.purpose !== "turn" ||
+        last?.role !== "user" ||
+        last.kind !== "context.state" ||
+        typeof delivered !== "number"
+      )
+        return result;
       try {
         boundary.update((current) => {
           const marker = current[slot];

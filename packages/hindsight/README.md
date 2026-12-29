@@ -202,7 +202,12 @@ export default defineAgent({
 
 Only this entry point uses [eve's experimental harness](https://eve.dev/docs/experimental/harness).
 It wraps the defaults. Check the installed eval on upgrades. The agent needs
-the slot's browse tool available to receive suggestions. Configure Hindsight's
+the slot's browse tool available to receive suggestions. While another
+participant is steering the turn (`session.auth.steeredBy`), the harness
+pauses early sends and suggestions even when the caller identity stays the
+same. Eve controls completed capture. It skips caller-scoped capture under
+the [identity hold](https://eve.dev/docs/concepts/security-model#caller-identity-hold).
+Shared scopes can still capture completed work. Configure Hindsight's
 watcher and model separately. Document saving and recall remain independent.
 
 - **Before completion**, the opening and selected tool work can leave the worker
@@ -267,6 +272,24 @@ retention for idle keys at the backend. Keep `maxAgeMs` shorter than the
 server's retention and deduplication windows. Before deleting history,
 stop writes and remove pending copies too. A resend can restore deleted
 data. Disabling recovery alone leaves those copies in place.
+
+### Before narrowing capture
+
+Recovery resends the previously authorized batch. Removing a tool from
+`includeTools` or tightening `project` does not filter pending copies.
+Use a dedicated private backend prefix or store for each retention policy,
+as in the Blob example above.
+
+1. Stop all workers that use the old policy and let in-flight sends finish.
+2. Use the backend's administrative controls to retire the entire old
+   prefix or store, including idle keys and prior versions. Verify removal
+   or restrict access until the backend's retention period permits deletion.
+   Rotating credentials or disabling replay alone does not erase copies.
+3. Start the narrower configuration with a fresh, empty private prefix or
+   store. Keep old versions and restores out of the new location.
+
+This discards any unsent work under that prefix. Handle existing Sessions
+and derived knowledge separately.
 
 ## Failure and retention
 

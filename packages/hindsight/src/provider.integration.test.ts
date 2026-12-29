@@ -1,7 +1,12 @@
 import { setTimeout as wait } from "node:timers/promises";
 import { slackModelTurn } from "eve/channels/slack";
 import { getCurrentAuth } from "eve/context";
-import type { HarnessCallContext } from "eve/experimental/harness";
+import * as events from "eve/events";
+import type {
+  HarnessCallContext,
+  HarnessNextContext,
+  HarnessRequestContext,
+} from "eve/experimental/harness";
 import { defineMemory, type MemoryTurnCompletedContext } from "eve/memory";
 import { inMemory, MemoryDocumentConflictError } from "eve/memory/file";
 import { byPrincipal } from "eve/memory/scope";
@@ -25,6 +30,7 @@ vi.mock("eve/context", () => ({
 }));
 // Observe the real timer without imposing a wall-clock deadline on the test.
 vi.mock("node:timers/promises", { spy: true });
+vi.mock("eve/events", { spy: true });
 afterEach(() => vi.unstubAllGlobals());
 const provider = defineMemory({
   scope: byPrincipal,
@@ -717,21 +723,33 @@ it("keeps a hint available after a failed model call and never hands it to anoth
     purpose: "turn",
     request: { tools: { history__browse: {} }, messages: [] },
   } as unknown as HarnessCallContext;
-  const call = harness.layers[0].call;
-  if (!call) throw Error("Missing call stage");
+  const layer = harness.layers[0];
+  const invoke = async (auth: typeof ctx.session.auth, fail = false) => {
+    vi.mocked(getCurrentAuth).mockReturnValue(auth.current);
+    const frame = {
+      ...ctx,
+      purpose: "turn",
+      session: { ...ctx.session, auth },
+    } as unknown as HarnessRequestContext;
+    const request = layer.request
+      ? await layer.request(frame, async () => step.request)
+      : step.request;
+    if (!layer.call) throw Error("Missing call stage");
+    return layer.call({ ...step, request }, async (override) => {
+      if (fail) throw Error("Model interrupted");
+      return override?.messages ?? request.messages;
+    });
+  };
   await slot.recall["turn.started"](ctx);
   await slot.recall["turn.started"](ctx);
-  vi.mocked(getCurrentAuth).mockReturnValue(context("red", "other", []).session.auth.current);
-  expect(await call(step, async (override) => override)).toBeUndefined();
+  const peer = context("red", "other", []).session.auth;
+  expect(await invoke(peer)).toEqual([]);
+  if (!peer.current) throw Error("Missing participant");
+  const steered = { ...ctx.session.auth, steeredBy: [peer.current] };
+  expect(await invoke(steered)).toEqual([]);
   expect(writes).toHaveLength(1);
-  vi.mocked(getCurrentAuth).mockReturnValue(ctx.session.auth.current);
-  await expect(
-    call(step, async () => {
-      throw Error("Model interrupted");
-    }),
-  ).rejects.toThrow("Model interrupted");
-  const request = await call(step, async (override) => override);
-  expect(request?.messages).toMatchObject([
+  await expect(invoke(ctx.session.auth, true)).rejects.toThrow("Model interrupted");
+  expect(await invoke(ctx.session.auth)).toMatchObject([
     { role: "user", content: expect.stringContaining("thought #19") },
   ]);
   await slot.capture["turn.completed"]({ ...ctx, messages: [...ctx.messages, reply("Reviewed.")] });
@@ -815,4 +833,49 @@ it("keeps only text from an inline selected result, even next to file and reason
     { role: "tool", tool_call_id: "x", content: "Correction: December." },
   ]);
   expect(JSON.stringify(body)).not.toMatch(/private|internal/);
+});
+
+it("holds selected work when another participant steers without replacing the caller", async () => {
+  const { provider: slot, harness } = hindsightWithThoughts({
+    slot: "history",
+    includeTools: ["check"],
+    apiUrl: "https://history.invalid",
+    apiKey: null,
+  });
+  const send = vi.fn(async () => Response.json({ thoughts: [], checking: false }));
+  vi.stubGlobal("fetch", send);
+  const ctx = context("blue", "retained", [user("Review")]);
+  await slot.recall["turn.started"](ctx);
+  const current = ctx.session.auth.current;
+  const peer = context("red", "steer", []).session.auth.current;
+  const step = {
+    ...ctx,
+    session: { ...ctx.session, auth: { current, steeredBy: [peer] } },
+    view: {},
+    history: [
+      {
+        role: "assistant",
+        content: [{ type: "tool-call", toolName: "check", callId: "one", input: "correction" }],
+      },
+      {
+        role: "tool",
+        content: [{ type: "tool-result", toolName: "check", callId: "one", output: "held" }],
+      },
+    ],
+  } as unknown as HarnessNextContext;
+  const seen = vi
+    .mocked(events.calls)
+    .mockReturnValue([
+      { name: "check", callId: "one", kind: "tool", label: "Check", state: "completed" },
+    ]);
+  try {
+    const next = harness.layers[0].next;
+    if (!next) throw Error("Missing next stage");
+    await next(step, async () => ({ model: true }));
+    expect(send).toHaveBeenCalledTimes(1);
+    await next({ ...step, session: ctx.session }, async () => ({ model: true }));
+    expect(send).toHaveBeenCalledTimes(2);
+  } finally {
+    seen.mockRestore();
+  }
 });
