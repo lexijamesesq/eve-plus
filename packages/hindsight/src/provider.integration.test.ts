@@ -731,13 +731,13 @@ it("keeps a hint available after a failed model call and never hands it to anoth
       purpose: "turn",
       session: { ...ctx.session, auth },
     } as unknown as HarnessRequestContext;
-    const request = layer.request
-      ? await layer.request(frame, async () => step.request)
-      : step.request;
     if (!layer.call) throw Error("Missing call stage");
-    return layer.call({ ...step, request }, async (override) => {
+    // eve shapes the request inside the call, once per attempt.
+    return layer.call(step, async (override) => {
+      const base = { ...step.request, messages: override?.messages ?? step.request.messages };
+      const request = layer.request ? await layer.request(frame, async () => base) : base;
       if (fail) throw Error("Model interrupted");
-      return override?.messages ?? request.messages;
+      return request.messages;
     });
   };
   await slot.recall["turn.started"](ctx);

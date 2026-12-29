@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { calls } from "eve/events";
 import {
   defineHarness,
@@ -72,7 +73,10 @@ export function hindsightWithThoughts(options: Omit<Options, "project"> & { slot
   const { slot } = options;
   if (!slot || "project" in options)
     throw Error("Live thoughts need a named slot with standard projection");
-  const receipt = `eve-plus.hindsight.${slot}`;
+  // Eve shapes each request inside call. Only call can update session state,
+  // and only after success. Keep the sequence local to that invocation.
+  const receipt = new AsyncLocalStorage<{ seq: number | undefined }>();
+
   // Eve can retain the caller and list the slot's tools while holding their
   // execution. Check the current session on both sides of the live exchange.
   function active(ctx: HarnessObserverContext) {
@@ -115,7 +119,10 @@ export function hindsightWithThoughts(options: Omit<Options, "project"> & { slot
     },
     async request(ctx, below) {
       const request = await below();
-      if (ctx.purpose !== "turn" || !request.tools[`${slot}__browse`]) return request;
+      const attempt = receipt.getStore();
+      if (ctx.purpose !== "turn" || !attempt) return request;
+      attempt.seq = undefined;
+      if (!request.tools[`${slot}__browse`]) return request;
       try {
         const current = active(ctx);
         if (!current) return request;
@@ -138,17 +145,10 @@ export function hindsightWithThoughts(options: Omit<Options, "project"> & { slot
                 (n.source ? `\nSource: ${JSON.stringify(n.source)}` : ""),
             )
             .join("\n");
+        attempt.seq = last.seq;
         return {
           ...request,
-          messages: [
-            ...request.messages,
-            {
-              role: "user",
-              kind: "context.state",
-              content,
-              metadata: { [receipt]: last.seq },
-            },
-          ],
+          messages: [...request.messages, { role: "user", kind: "context.state", content }],
         };
       } catch {
         if (!ctx.abortSignal?.aborted) console.error("Hindsight live check unavailable");
@@ -156,18 +156,11 @@ export function hindsightWithThoughts(options: Omit<Options, "project"> & { slot
       }
     },
     async call(ctx, below) {
-      // The request stage is read-only. Record only the sequence of a hint
-      // delivered to a successful model call, never the hint itself.
-      const result = await below();
-      const last = ctx.request.messages.at(-1);
-      const delivered = last?.metadata?.[receipt];
-      if (
-        ctx.purpose !== "turn" ||
-        last?.role !== "user" ||
-        last.kind !== "context.state" ||
-        typeof delivered !== "number"
-      )
-        return result;
+      if (ctx.purpose !== "turn") return below();
+      const attempt: { seq: number | undefined } = { seq: undefined };
+      const result = await receipt.run(attempt, below);
+      const delivered = attempt.seq;
+      if (delivered === undefined) return result;
       try {
         boundary.update((current) => {
           const marker = current[slot];
