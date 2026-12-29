@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { setTimeout as wait } from "node:timers/promises";
 import { sdk } from "@vectorize-io/hindsight-client";
 import {
   buildRecallContent,
@@ -82,6 +83,13 @@ function mark(ctx: MemoryTurnStartedContext) {
   }
 }
 
+function isConversation(message: HistoryMessage) {
+  return (
+    message.role !== "system" &&
+    (message.role !== "user" || (message.kind === "user" && !message.metadata?.["eve.imported"]))
+  );
+}
+
 // Use the same scoped SDK connection as discovery and the official eve recall format.
 async function recall(ctx: MemoryTurnStartedContext, options: Options) {
   try {
@@ -93,7 +101,7 @@ async function recall(ctx: MemoryTurnStartedContext, options: Options) {
     const { data, response } = await sdk.recallMemories({
       ...request(options, ctx),
       body: {
-        query: buildRecallQuery(ctx.turn.input.slice(-1)),
+        query: buildRecallQuery(ctx.turn.input.slice(-1).filter(isConversation)),
         budget,
         max_tokens: maxTokens,
         types,
@@ -149,11 +157,7 @@ function project(ctx: MemoryTurnCompletedContext, options: Options) {
       ? "unknown"
       : (auth.current?.principalId ?? "unknown");
   for (const [i, message] of ctx.messages.slice(marker.start).entries()) {
-    if (
-      message.role === "system" ||
-      (message.role === "user" && (message.kind !== "user" || message.metadata?.["eve.imported"]))
-    )
-      continue;
+    if (!isConversation(message)) continue;
     const custom = options.project?.(message, ctx, { opening: i === 0 });
     if (custom !== undefined) {
       if (custom) {
@@ -203,6 +207,23 @@ function project(ctx: MemoryTurnCompletedContext, options: Options) {
   return entries;
 }
 
+// Sessions deduplicates message IDs within a bank and session. Reuse the entire
+// request, including the original deadline, if the acknowledgement was lost.
+async function append(
+  batch: Parameters<typeof sdk.appendSession<false>>[0] & { signal: AbortSignal },
+) {
+  batch.signal.throwIfAborted();
+  const { error, response, request } = await sdk.appendSession(batch);
+  if (!error) return;
+  const interrupted = request && (!response || response.ok) && error instanceof TypeError;
+  if (!interrupted && ![408, 429, 500, 502, 503, 504].includes(response?.status ?? 0)) throw error;
+  const after = response?.headers.get("Retry-After");
+  if (after && after !== "0" && after !== "1") throw error;
+  await wait(after === "1" ? 1000 : 200, undefined, { signal: batch.signal });
+  batch.signal.throwIfAborted();
+  await sdk.appendSession({ ...batch, throwOnError: true });
+}
+
 /** Scoped conversation history. Document saving and automatic recall are opt-in. */
 export function hindsightSessions(options: Options = {}) {
   return defineMemoryProvider({
@@ -222,15 +243,13 @@ export function hindsightSessions(options: Options = {}) {
           stage = "connection";
           const req = request(options, ctx);
           stage = "append";
-          req.signal.throwIfAborted();
           const session_id = ctx.session.id.length <= 256 ? ctx.session.id : digest(ctx.session.id);
           const messages = entries.map((entry, i) => ({
             id: `${id}-${i}`,
             ...entry,
           }));
-          await sdk.appendSession({
+          await append({
             ...req,
-            throwOnError: true,
             path: { ...req.path, session_id },
             body: {
               session: { document: options.document ?? false, thoughts: false },
