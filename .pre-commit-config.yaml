@@ -5,7 +5,7 @@ default_stages: [pre-commit]
 
 repos:
   - repo: https://github.com/lexijamesesq/dotty
-    rev: v2026.11.28
+    rev: v2026.12.25
     hooks:
       - id: gitleaks-staged
         stages: [pre-commit]
@@ -39,7 +39,7 @@ repos:
         stages: [pre-commit]
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.17.6
+    rev: v0.17.8
     hooks:
       - id: ruff
         args: [--fix]
@@ -93,10 +93,10 @@ repos:
 
   # Biome owns web formatting; JSON uses the native syntax check above.
   - repo: https://github.com/biomejs/pre-commit
-    rev: v2.6.9
+    rev: v2.6.12
     hooks:
       - id: biome-check
-        additional_dependencies: ["@biomejs/biome@2.6.9"]
+        additional_dependencies: ["@biomejs/biome@2.6.12"]
         exclude: '\.(jsonc?|vue|svelte|astro)$'
         stages: [pre-commit]
 
@@ -108,5 +108,5 @@ repos:
     hooks:
       - id: prettier
         types_or: [html]
-        additional_dependencies: ["prettier@3.10.1"]
+        additional_dependencies: ["prettier@3.10.3"]
         stages: [pre-commit]
