@@ -2,7 +2,7 @@
 
 Give an eve agent tools to browse, search and read previous conversations. A completed
 turn appends to [Hindsight Sessions](https://hindsight.ai/oss/developer/sessions).
-By default there is no automatic recall or extraction. eve runs the conversation.
+Live thoughts, recovery, automatic recall and extraction are off by default. eve runs the conversation.
 
 ## Install
 
@@ -11,7 +11,7 @@ Install from the release tag with pnpm. The package builds its JavaScript and
 declarations from source during Git preparation.
 
 ```sh
-pnpm add 'github:lexijamesesq/eve-plus#hindsight--v0.1.1&path:packages/hindsight'
+pnpm add 'github:lexijamesesq/eve-plus#hindsight--v0.2.0&path:packages/hindsight'
 ```
 
 For pnpm installations that require approval, review the tag's commit and allow
@@ -87,12 +87,15 @@ A search can miss a correction in the middle. Inspect the source session.
 
 ## Choose what to retain
 
-The slot sends one batch after a successful turn. It keeps ordinary user and
+By default the slot sends one batch after a successful turn. It keeps ordinary user and
 assistant text, including incoming peer messages. Labels use the caller
 identity and available channel, space or schedule. They identify context.
 A hook can inherit a caller, and a steer can mix speakers. Neither the caller
 label nor an assistant reply proves who approved or delivered an action.
-Framework input, separate imported history rows and reasoning are excluded.
+Framework input, separate imported history rows, reasoning and structured
+attachment bodies are excluded. A quotation in ordinary text is still text,
+even if it looks like a framework notice. Text rendered inline by a channel
+or supplied in tool arguments or JSON can include file contents and paths.
 
 **Slack** supplies the text eve rendered for the agent. It can include earlier
 thread messages, channel guidance and configured profile fields. The slot
@@ -143,7 +146,10 @@ provider: hindsightSessions({
   text. For the recall query, the official helper normalizes whitespace
   and truncates the text to at most 2,000 characters.
   Recall can read existing knowledge with document saving off. It adds a
-  request and model context. Background thoughts stay off in all modes.
+  request and model context. Unscored results remain eligible. A transient
+  failure gets the same single retry as completed capture. An unavailable
+  bank does not block the next turn's lookup. A 404 supplies the official
+  empty block. Other failures add no context and eve can keep prior recall.
 - Choose graph-assisted retrieval and observation generation through
   Hindsight's bank settings (`enable_graph_retrieval`, `enable_observations`).
   Recall can use existing links and observations. Selecting observation
@@ -158,6 +164,133 @@ does not rewrite existing sessions. The native session update API can change
 their flags separately. Previously saved or expired ranges are not replayed.
 Turning an option off leaves existing data and in-flight work in place.
 
+## Live thoughts
+
+To let a suggestion reach the agent before its next decision, mount the two
+parts of one integration. Keep the same connection and scope. The slot name
+matches the memory file. Use the harness alongside the existing model in
+`agent/agent.ts`.
+
+```ts
+// agent/lib/history.ts
+import { hindsightWithThoughts } from "@eve-plus/hindsight/thoughts";
+
+export const history = hindsightWithThoughts({
+  slot: "history",
+  includeTools: ["check"], // optional, use the name of an existing tool
+});
+```
+
+```ts
+// agent/memory/history.ts
+import { defineMemory } from "eve/memory";
+import { history } from "../lib/history";
+
+export default defineMemory({ scope: "self", provider: history.provider });
+```
+
+```ts
+// agent/agent.ts
+import { defineAgent } from "eve";
+import { history } from "./lib/history";
+
+export default defineAgent({
+  model: "anthropic/claude-opus-5.5",
+  experimental: { harness: history.harness },
+});
+```
+
+Only this entry point uses [eve's experimental harness](https://eve.dev/docs/experimental/harness).
+It wraps the defaults. Check the installed eval on upgrades. The agent needs
+the slot's browse tool available to receive suggestions. While another
+participant is steering the turn (`session.auth.steeredBy`), the harness
+pauses early sends and suggestions even when the caller identity stays the
+same. Eve controls completed capture. It skips caller-scoped capture under
+the [identity hold](https://eve.dev/docs/concepts/security-model#caller-identity-hold).
+Shared scopes can still capture completed work. Configure Hindsight's
+watcher and model separately. Document saving and recall remain independent.
+
+- **Before completion**, the opening and selected tool work can leave the worker
+  and persist even if the turn later fails or is cancelled. This includes
+  rendered channel input (such as earlier Slack posts, guidance and profile
+  fields), speaker and source labels, selected arguments, results and errors.
+  Exclude unsuitable contexts via scope. Use the standard provider if you
+  need `project`. A completed-turn decision comes too late for an early send.
+- The provider opens the same Session, appends selected work between steps
+  and finishes with the remaining messages and a turn end. A call's text
+  commentary can arrive later than its tool record. Before a model call the
+  harness checks once for pending thoughts. Each early request has a 1.5 s
+  deadline. There is no wait loop. A late thought may reach a later step
+  or turn in that session, or never arrive.
+- A thought and any source accompany just that model call as user context.
+  The agent can check or ignore it. The next check or completed capture
+  acknowledges delivery by sequence after the model call succeeds.
+  An interrupted delivery can repeat. The integration does not copy the
+  hint into conversation history. A reply can still quote it.
+- Hindsight can retrieve other memories in the bank and send work and
+  evidence to its configured model. Even if no suggestion returns, there
+  can be inference charges, server logs and retained history. A delivered
+  suggestion also uses the agent's model context.
+
+## Recover a failed save
+
+To keep failed completed batches across sessions, supply a private
+[eve document backend](https://eve.dev/docs/memory/file). For example, with
+a configured private Blob store, add this option to either provider.
+
+```ts
+import { vercelBlob } from "eve/memory/file/vercel";
+
+const recovery = {
+  backend: vercelBlob({ prefix: "history/pending" }),
+  tenant: "workspace-a",
+  maxAgeMs: 15 * 60 * 1000,
+};
+```
+
+Use `hindsightSessions({ recovery })`, or include `recovery` in
+`hindsightWithThoughts`. Keep the tenant identifier stable across key
+rotation and distinct for each service account boundary. The document key
+also binds the API URL and resolved bank. Changing either selects another
+queue. Nothing probes or forwards to a corrected endpoint.
+
+Transport failures, HTTP 401, 403, 404, 408, 429 and server errors can leave
+a pending batch. On later turn starts the same owner can recover up to four
+batches in order with a two-second replay budget. Replay uses the original
+Session, message IDs and timestamps with current credentials. It skips
+incompatible document or thought settings. A failed resend stops that pass.
+A blocked batch does not prevent new capture. Late arrivals can follow newer
+messages in storage order. An interrupted write can leave a gap.
+
+Pending documents contain projected content, including any sensitive tool
+fields. They exclude connection credentials. The limit per key is 32 batches
+and 512 KiB of JSON. Full or unavailable storage leaves a logged gap.
+Conditional writes protect concurrent changes. No process runs in the
+background. Expired batches are skipped and pruned on access. Empty queues
+are overwritten with `[]`. Configure deletion, old-version cleanup and
+retention for idle keys at the backend. Keep `maxAgeMs` shorter than the
+server's retention and deduplication windows. Before deleting history,
+stop writes and remove pending copies too. A resend can restore deleted
+data. Disabling recovery alone leaves those copies in place.
+
+### Before narrowing capture
+
+Recovery resends the previously authorized batch. Removing a tool from
+`includeTools` or tightening `project` does not filter pending copies.
+Use a dedicated private backend prefix or store for each retention policy,
+as in the Blob example above.
+
+1. Stop all workers that use the old policy and let in-flight sends finish.
+2. Use the backend's administrative controls to retire the entire old
+   prefix or store, including idle keys and prior versions. Verify removal
+   or restrict access until the backend's retention period permits deletion.
+   Rotating credentials or disabling replay alone does not erase copies.
+3. Start the narrower configuration with a fresh, empty private prefix or
+   store. Keep old versions and restores out of the new location.
+
+This discards any unsent work under that prefix. Handle existing Sessions
+and derived knowledge separately.
+
 ## Failure and retention
 
 A native eve state marker records the opening position, scope and input digest.
@@ -171,7 +304,7 @@ Capture retries the same Sessions batch once after a fetch interruption
 or HTTP 408, 429, 500, 502, 503 or 504. Both attempts share one eight-second
 deadline and honor cancellation. The usual delay is 200 ms. A one-second
 `Retry-After` raises it to one second. Longer or unrecognized delays stop
-the retry. There is no queue or fallback destination.
+the immediate retry. Recovery is optional. There is no fallback destination.
 
 If the first write succeeded but its response was lost, Hindsight 1.4.1
 recognizes the same message IDs in that bank and session. This protection

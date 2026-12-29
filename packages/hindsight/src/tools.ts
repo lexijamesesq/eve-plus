@@ -22,6 +22,15 @@ export function request(
   ctx: Pick<MemoryToolsContext, "memory" | "abortSignal">,
   signal?: AbortSignal,
 ) {
+  return connection(options, bankFromScope(ctx.memory.scope), ctx.abortSignal, signal);
+}
+
+export function connection(
+  options: ConnectionOptions,
+  bank: string,
+  abort: AbortSignal,
+  signal?: AbortSignal,
+) {
   const { apiUrl, apiKey } = resolveConnection(options);
   const client = createClient({
     baseUrl: apiUrl,
@@ -30,12 +39,8 @@ export function request(
   });
   return {
     client,
-    signal: AbortSignal.any([
-      ctx.abortSignal,
-      AbortSignal.timeout(8000),
-      ...(signal ? [signal] : []),
-    ]),
-    path: { bank_id: bankFromScope(ctx.memory.scope) },
+    signal: AbortSignal.any([abort, AbortSignal.timeout(8000), ...(signal ? [signal] : [])]),
+    path: { bank_id: bank },
   };
 }
 type RequestOptions = ReturnType<typeof request>;

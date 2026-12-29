@@ -116,11 +116,11 @@ reject_peer "$EXCLUDED_CONSUMER" "$EXCLUDED_EVE"
 # The Sessions slot has a different eve peer. Exercise its installed capture path.
 HISTORY_EVE="$(node -p 'require("./packages/hindsight/package.json").devDependencies.eve')"
 QUICKSTART="$(new_consumer history-agent "$HISTORY_EVE" "$HISTORY")"
-if ! (cd "$QUICKSTART" && pnpm install && pnpm exec eve build && pnpm exec eve eval capture --strict); then
-	echo "FAIL hindsight on eve $HISTORY_EVE: quickstart install, build or capture failed" >&2
+if ! (cd "$QUICKSTART" && pnpm install && pnpm exec eve build && pnpm exec eve eval capture --strict && HISTORY_THOUGHTS=1 pnpm exec eve eval thoughts --strict); then
+	echo "FAIL hindsight on eve $HISTORY_EVE: quickstart install, build or eval failed" >&2
 	exit 1
 fi
-echo "PASS hindsight on eve $HISTORY_EVE: the quickstart compiles and captures two turns"
+echo "PASS hindsight on eve $HISTORY_EVE: the quickstart captures two turns and delivers a live suggestion"
 
 EXCLUDED_CONSUMER="$(new_consumer history-agent "$EVE" "$HISTORY")"
 reject_peer "$EXCLUDED_CONSUMER" "$EVE"
