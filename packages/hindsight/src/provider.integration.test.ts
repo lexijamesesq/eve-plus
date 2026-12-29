@@ -1,3 +1,4 @@
+import { setTimeout as wait } from "node:timers/promises";
 import { slackModelTurn } from "eve/channels/slack";
 import { defineMemory, type MemoryTurnCompletedContext } from "eve/memory";
 import { byPrincipal } from "eve/memory/scope";
@@ -17,6 +18,8 @@ vi.mock("eve/context", () => ({
     };
   },
 }));
+// Observe the real timer without imposing a wall-clock deadline on the test.
+vi.mock("node:timers/promises", { spy: true });
 afterEach(() => vi.unstubAllGlobals());
 const provider = defineMemory({
   scope: byPrincipal,
@@ -139,26 +142,58 @@ it("binds every read and write to the resolved slot even when both banks use the
     }
   }
 });
-it("replays the same projected batch after a lost response, even if configuration changes", async () => {
-  const writes: { url: string; body: string }[] = [];
-  const project = vi.fn(() => ({ role: "user" as const, text: "Revision " + writes.length }));
-  const options = { apiUrl: "https://history.invalid", apiKey: null, project };
-  const slot = hindsightSessions(options);
-  const ctx = context("blue", "lost", [user("Revision")]);
-  vi.stubGlobal("fetch", async (req: Request) => {
-    writes.push({ url: req.url, body: await req.text() });
-    if (writes.length === 1) {
-      options.apiUrl = "https://other.invalid";
-      throw new TypeError("fetch failed");
-    }
-    return Response.json({ thoughts: [], checking: false });
-  });
-  slot.recall["turn.started"](ctx);
-  await slot.capture["turn.completed"](ctx);
-  expect(project).toHaveBeenCalledTimes(1);
-  expect(writes).toHaveLength(2);
-  expect(writes[0].url).toBe("https://history.invalid/v1/default/banks/blue/sessions/same");
-  expect(writes[1]).toEqual(writes[0]);
+it.each(["before headers", "during body read"])(
+  "replays the same projected batch after interruption %s, even if configuration changes",
+  async (loss) => {
+    const writes: { url: string; body: string }[] = [];
+    const project = vi.fn(() => ({ role: "user" as const, text: "Revision " + writes.length }));
+    const options = { apiUrl: "https://history.invalid", apiKey: null, project };
+    const slot = hindsightSessions(options);
+    const ctx = context("blue", "lost", [user("Revision")]);
+    vi.stubGlobal("fetch", async (req: Request) => {
+      writes.push({ url: req.url, body: await req.text() });
+      if (writes.length === 1) {
+        options.apiUrl = "https://other.invalid";
+        if (loss === "before headers") throw new TypeError("fetch failed");
+        const body = new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('{"thoughts":'));
+          },
+          pull(controller) {
+            controller.error(new TypeError("terminated"));
+          },
+        });
+        return new Response(body, { headers: { "Content-Type": "application/json" } });
+      }
+      return Response.json({ thoughts: [], checking: false });
+    });
+    slot.recall["turn.started"](ctx);
+    await slot.capture["turn.completed"](ctx);
+    expect(project).toHaveBeenCalledTimes(1);
+    expect(writes).toHaveLength(2);
+    expect(writes[0].url).toBe("https://history.invalid/v1/default/banks/blue/sessions/same");
+    expect(writes[1]).toEqual(writes[0]);
+  },
+);
+
+it.each([
+  { after: "0", delay: 200 },
+  { after: "1", delay: 1000 },
+])("retries after $delay ms for Retry-After $after", async ({ after, delay }) => {
+  vi.mocked(wait).mockClear();
+  const ctx = context("blue", "retry-" + after, [user("Update")]);
+  start(ctx);
+  const send = vi
+    .fn<() => Promise<Response>>()
+    .mockResolvedValueOnce(new Response(null, { status: 429, headers: { "Retry-After": after } }))
+    .mockImplementationOnce(async () => {
+      expect(vi.mocked(wait).mock.settledResults).toMatchObject([{ type: "fulfilled" }]);
+      return Response.json({ thoughts: [], checking: false });
+    });
+  vi.stubGlobal("fetch", send);
+  await capture(ctx);
+  expect(send).toHaveBeenCalledTimes(2);
+  expect(vi.mocked(wait).mock.calls.map(([ms]) => ms)).toEqual([delay]);
 });
 
 it.each([
