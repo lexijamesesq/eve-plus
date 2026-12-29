@@ -130,7 +130,10 @@ provider: hindsightSessions({
   the conversation to its session document. Hindsight owns indexing,
   extraction and consolidation. There is no separate retain call. Its
   document omits tool results and reduces calls to short action lines.
-  The original Sessions records remain the place to inspect tool exchanges.
+  Inspect tool exchanges in the original Sessions records while retained.
+  New sessions inherit the bank's `session_drop_saved_turns` (off by default).
+  If you need the originals, check the effective `drop_saved_turns` setting
+  on existing sessions too. When enabled it removes original turns on save.
 - `recall` defaults to false. Set it to true for the standard medium budget
   and 1,024 tokens, or supply the options above. At turn start the provider
   queries the same bank and uses the official eve integration's memory
