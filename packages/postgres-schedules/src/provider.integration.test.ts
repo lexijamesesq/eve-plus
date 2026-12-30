@@ -156,6 +156,10 @@ describe("PostgreSQL", () => {
     expect(JSON.stringify(log.mock.calls)).not.toContain("unpublished");
     expect(await a.provider.get(ctx(), item.name)).toMatchObject({ state: "inactive" });
     await b.provider.enable(ctx(), item.name);
+    await b.tick(ctx(send));
+    await b.tick(ctx(send));
+    expect(send).toHaveBeenCalledTimes(5);
+    expect(await a.provider.get(ctx(), item.name)).toMatchObject({ state: "active" });
     await b.tick(ctx(async () => {}));
     expect(await a.provider.get(ctx(), item.name)).toMatchObject({ state: "completed" });
   });
@@ -193,6 +197,55 @@ describe("PostgreSQL", () => {
     await b.tick(ctx(send));
     expect(new Set(send.mock.calls.map(([d]) => d.occurrence.executionId)).size).toBe(2);
   });
+  it("never replays a manual invocation that may already have acted", async () => {
+    await using f = fixture();
+    const { a, b, ctx } = f;
+    await a.provider.create(ctx(), item);
+    const send = vi.fn(async () => {
+      throw Error("response lost");
+    });
+    const op = ctx(send);
+    await expect(a.provider.invoke(op, item.name)).rejects.toThrow("Invocation failed");
+    await a.close();
+    await expect(b.provider.invoke(op, item.name)).rejects.toThrow("Unconfirmed invocation");
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+  it.each(["clock", "manual"])(
+    "releases a cancelled %s reservation before dispatch",
+    async (mode) => {
+      await using f = fixture();
+      const { a, b, ctx } = f;
+      const row = await a.provider.create(ctx(), item);
+      f.advance();
+      const send = vi.fn(async (_: ScheduleDelivery) => {});
+      const op = ctx(send);
+      const stop = new AbortController();
+      // Let the actual reservation commit, cancelling while the driver awaits its result.
+      const query = Client.prototype.query;
+      const spy = vi.spyOn(Client.prototype, "query").mockImplementation(function (
+        this: Client,
+        ...args
+      ) {
+        const result = Reflect.apply(query, this, args);
+        if (mode === "manual" ? args[0] === "COMMIT" : /claimed=true/.test(String(args[0])))
+          stop.abort();
+        return result;
+      });
+      const cancelled = { ...op, abortSignal: stop.signal };
+      await expect(
+        mode === "manual" ? a.provider.invoke(cancelled, item.name) : a.tick(cancelled),
+      ).rejects.toMatchObject({ name: "AbortError" });
+      spy.mockRestore();
+      expect(send).not.toHaveBeenCalled();
+      await a.close();
+      if (mode === "manual") await b.provider.invoke(op, item.name);
+      else await b.tick(op);
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(send.mock.calls[0][0].occurrence.executionId).toBe(
+        mode === "manual" ? `manual-${op.operationId}` : row.scheduleId,
+      );
+    },
+  );
   it("keeps an uncertain handoff inactive after a failed completion write and replacement", async () => {
     await using f = fixture();
     const { ctx, a, b } = f;

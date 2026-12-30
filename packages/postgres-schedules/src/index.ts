@@ -187,7 +187,16 @@ export function postgresSchedules({ connectionString }: { connectionString: stri
       });
       if (done) return;
       if (!pending) throw new ScheduleError("Unconfirmed invocation. Check the destination.");
-      ctx.abortSignal.throwIfAborted();
+      if (ctx.abortSignal.aborted) {
+        // No handoff started. Only this invocation owns the new reservation.
+        await access({ ...ctx, abortSignal: AbortSignal.timeout(5000) }, (db, scope) =>
+          db.query(
+            "DELETE FROM eve_schedules.receipts_v1 WHERE scope=$1 AND operation=$2 AND kind='invoke' AND result='false'",
+            [scope, ctx.operationId],
+          ),
+        );
+        ctx.abortSignal.throwIfAborted();
+      }
       try {
         await deliver({
           payload: pending.payload,
@@ -248,7 +257,19 @@ export function postgresSchedules({ connectionString }: { connectionString: stri
           ).rows[0],
       );
       if (!timer) continue;
-      ctx.abortSignal.throwIfAborted();
+      if (ctx.abortSignal.aborted) {
+        // Release only an unsent claim, preserving a concurrent disable or delete.
+        await access({ ...ctx, abortSignal: AbortSignal.timeout(5000) }, (db, scope) =>
+          db.query(
+            `UPDATE eve_schedules.once_v1 SET claimed=false, paused=false,
+              state=CASE WHEN paused THEN 'inactive' ELSE 'active' END,
+              revision=revision+1, updated=$4
+             WHERE scope=$1 AND name=$2 AND id=$3 AND claimed`,
+            [scope, name, scheduleId, Date.now()],
+          ),
+        );
+        ctx.abortSignal.throwIfAborted();
+      }
       const scheduledAt = new Date(due(timer.expression)).toISOString();
       const send = () =>
         deliver({

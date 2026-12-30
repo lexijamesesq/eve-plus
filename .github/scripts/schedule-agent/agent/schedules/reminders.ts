@@ -1,7 +1,17 @@
-import { defineDynamicSchedules } from "eve/schedules";
+import { defineDynamicSchedules, type SchedulePrincipalReference } from "eve/schedules";
 import { z } from "zod";
 import inbox from "../channels/inbox";
 import { owner, timers } from "../lib/reminders";
+
+function isOwner(principal: SchedulePrincipalReference) {
+  return (
+    principal.principalId === owner.principalId &&
+    principal.authenticator === owner.authenticator &&
+    principal.type === owner.principalType &&
+    principal.issuer === undefined &&
+    principal.subject === undefined
+  );
+}
 
 export default defineDynamicSchedules({
   provider: timers.provider,
@@ -9,24 +19,11 @@ export default defineDynamicSchedules({
   scope({ session, operation }) {
     const who = session.auth.current;
     if (!who && session.schedule?.definition === "clock" && operation === "list") return "personal";
-    return who?.principalId === owner.principalId &&
-      who.authenticator === owner.authenticator &&
-      who.principalType === owner.principalType &&
-      who.issuer === undefined &&
-      who.subject === undefined
-      ? "personal"
-      : null;
+    return who && isOwner({ ...who, type: who.principalType }) ? "personal" : null;
   },
   approval: { create: () => "not-applicable" },
   async auth({ principal, schedule }) {
-    if (
-      principal.principalId === owner.principalId &&
-      principal.authenticator === owner.authenticator &&
-      principal.type === owner.principalType &&
-      principal.issuer === undefined &&
-      principal.subject === undefined
-    )
-      return { ...owner, attributes: { verified: "current" } };
+    if (isOwner(principal)) return { ...owner, attributes: { verified: "current" } };
     await schedule.disable();
     return null;
   },

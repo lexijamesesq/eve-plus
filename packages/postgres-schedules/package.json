@@ -31,8 +31,8 @@
     "build": "tsc -p tsconfig.build.json",
     "prepare": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.check.json && tsc -p tsconfig.build.json",
-    "test": "vitest run src/provider.test.ts",
-    "test:integration": "vitest run src/provider.integration.test.ts"
+    "test": "vitest run --config vitest.unit.config.ts",
+    "test:integration": "vitest run --config vitest.integration.config.ts"
   },
   "dependencies": {
     "pg": "8.23.1"

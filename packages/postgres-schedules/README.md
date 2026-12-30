@@ -162,6 +162,9 @@ session ends. Check the destination before repeating an uncertain effect.
   original effect before retrying. Create a new timer for distinct work. A completed
   callback cannot be rearmed. Completion confirms dispatch only. Verify any
   downstream session and its result separately.
+- If cancellation arrives before dispatch, the provider releases the unsent
+  reservation when storage is available. Check the destination if cleanup
+  fails or the sender has already started.
 - A crash after claim or an uncertain completion write leaves the schedule
   inactive and claimed. Reconcile the original ID and destination before
   deleting it. Only create a replacement when the effect is still owed.
