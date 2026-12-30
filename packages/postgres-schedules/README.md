@@ -140,8 +140,10 @@ async run({ auth, occurrence, payload, to }) {
 }
 ```
 
-Use a separate key for each intended effect. The static handler owns the
-session handoff. A channel's session key can cease to deduplicate after the
+The static sender can continue an existing conversation. For isolation,
+use a dedicated channel address per occurrence, as above. Forward the
+revalidated creator and use a separate key for each intended effect.
+A channel's session key can cease to deduplicate after the
 session ends. Check the destination before repeating an uncertain effect.
 
 ## Delivery and recovery
@@ -156,7 +158,8 @@ session ends. Check the destination before repeating an uncertain effect.
   later ticks, up to three attempts with the same execution ID. A disabled
   or deleted schedule cannot retry automatically.
 - A callback may have acted before rejecting. Use the execution ID at the
-  destination. Review the effect before enabling a failed timer. A completed
+  destination. Editing a failed timer preserves that ID. Reconcile the
+  original effect before retrying. Create a new timer for distinct work. A completed
   callback cannot be rearmed. Completion confirms dispatch only. Verify any
   downstream session and its result separately.
 - A crash after claim or an uncertain completion write leaves the schedule
@@ -186,9 +189,10 @@ own database. PostgreSQL 17 is the tested version. The pool is lazy. Call
   deletion to prevent delayed writes from recreating work. Plan retention
   for both tables. Only prune receipts once the caller can no longer replay
   those operations. Retiring a collection includes its receipts and backups.
-- Verify the database identity and restore both tables together before
-  starting a clock. An empty database initializes as new. A missing table
-  in the existing schema fails closed. Check the original destination
+- Stop all workers, verify the database identity and restore both tables
+  together before restarting. An empty database initializes as new. The
+  pool checks for missing tables in an existing schema at initialization
+  only. Check the original destination
   before resuming from an older snapshot.
 
 Inspect state without selecting the payload. Times are milliseconds since
