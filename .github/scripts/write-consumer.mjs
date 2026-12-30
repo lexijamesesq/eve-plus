@@ -25,14 +25,16 @@ function commitOf(ref) {
   return peeled;
 }
 
-const history = entries.length === 1 && entries[0].startsWith("packages/hindsight#");
-const memory = read(history ? "packages/hindsight" : "packages/memory");
+const standalone =
+  entries.length === 1 && /^packages\/(hindsight|postgres-schedules)#/.test(entries[0]);
+const fixture = read(standalone ? entries[0].split("#")[0] : "packages/memory");
 const dependencies = {
-  ai: memory.devDependencies.ai,
-  ...(!history && { "better-sqlite3": memory.dependencies["better-sqlite3"] }),
+  ai: fixture.devDependencies.ai,
+  ...(fixture.name === "@eve-plus/postgres-schedules" && { zod: fixture.devDependencies.zod }),
+  ...(!standalone && { "better-sqlite3": fixture.dependencies["better-sqlite3"] }),
   eve,
 };
-const builds = history ? {} : { "better-sqlite3": false };
+const builds = standalone ? {} : { "better-sqlite3": false };
 const names = [];
 for (const entry of entries) {
   const [packageDir, ref] = entry.split("#");

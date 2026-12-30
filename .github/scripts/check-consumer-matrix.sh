@@ -42,6 +42,8 @@ for PACKAGE_DIR in packages/*/; do
 	fi
 	if [[ $PACKAGE_DIR == packages/hindsight ]]; then
 		HISTORY="$PACKAGE_DIR#$REF"
+	elif [[ $PACKAGE_DIR == packages/postgres-schedules ]]; then
+		SCHEDULES="$PACKAGE_DIR#$REF"
 	else
 		PACKAGES+=("$PACKAGE_DIR#$REF")
 	fi
@@ -123,4 +125,15 @@ fi
 echo "PASS hindsight on eve $HISTORY_EVE: the quickstart captures two turns and delivers a live suggestion"
 
 EXCLUDED_CONSUMER="$(new_consumer history-agent "$EVE" "$HISTORY")"
+reject_peer "$EXCLUDED_CONSUMER" "$EVE"
+
+# The clock and the dynamic definition must compile without runtime database credentials.
+SCHEDULE_EVE="$(node -p 'require("./packages/postgres-schedules/package.json").devDependencies.eve')"
+REMINDERS="$(new_consumer schedule-agent "$SCHEDULE_EVE" "$SCHEDULES")"
+if ! (cd "$REMINDERS" && pnpm install && pnpm exec eve build); then
+	echo "FAIL postgres-schedules on eve $SCHEDULE_EVE: quickstart install or build failed" >&2
+	exit 1
+fi
+echo "PASS postgres-schedules on eve $SCHEDULE_EVE: compiled the reminder agent"
+EXCLUDED_CONSUMER="$(new_consumer schedule-agent "$EVE" "$SCHEDULES")"
 reject_peer "$EXCLUDED_CONSUMER" "$EVE"
