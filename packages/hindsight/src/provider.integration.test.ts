@@ -249,13 +249,18 @@ it("does not retry after cancellation or with a long or invalid Retry-After", as
   expect(send).toHaveBeenCalledTimes(1);
 });
 
-it("projects only the verified opening post and labels a mixed steer without guessing", async () => {
+it("keeps the verified opening when eve inserts a connection catalog before the channel context", async () => {
   const requests: Request[] = [];
   vi.stubGlobal("fetch", async (req: Request) => {
     requests.push(req);
     return Response.json({ thoughts: [], checking: false });
   });
-  const original = context("shared", "mixed", [user("wrapped prompt with prior history")]);
+  const instructions: Message = { role: "user", kind: "context.instruction", content: "Channel" };
+  const catalog: Message = { role: "user", kind: "context.state", content: "Available tools" };
+  const original = context("shared", "mixed", [
+    instructions,
+    user("wrapped prompt with prior history"),
+  ]);
   const ctx = {
     ...original,
     session: {
@@ -279,12 +284,33 @@ it("projects only the verified opening post and labels a mixed steer without gue
   slot.recall["turn.started"](ctx);
   await slot.capture["turn.completed"]({
     ...ctx,
-    messages: [...ctx.messages, user("Cancel"), reply("private answer")],
+    messages: [catalog, ...ctx.messages, user("Cancel"), reply("private answer")],
   });
   expect((await requests[0].json()).messages).toMatchObject([
     { content: "owner | room/7 | Start" },
     { content: "unknown | Cancel" },
   ]);
+});
+
+it("never searches past a changed opening for a matching later message", async () => {
+  const fetch = vi.fn();
+  vi.stubGlobal("fetch", fetch);
+  const input = user("Send");
+  const prior = reply("Prior answer");
+  const ctx = context("blue", "repeat", [prior, input]);
+  start(ctx);
+  const catalog: Message = { role: "user", kind: "context.state", content: "Available tools" };
+  for (const prefix of [
+    [catalog, user("Different request")],
+    [prior, catalog, user("Different request")],
+    [prior, catalog, { ...catalog, metadata: { "eve.imported": true } }],
+    [prior, catalog, reply("Another answer")],
+  ]) {
+    await expect(capture({ ...ctx, messages: [...prefix, input, reply("Done")] })).rejects.toThrow(
+      /projection/,
+    );
+  }
+  expect(fetch).not.toHaveBeenCalled();
 });
 
 it("excludes adjacent cancelled or silent sends without losing a subsequent steer", async () => {

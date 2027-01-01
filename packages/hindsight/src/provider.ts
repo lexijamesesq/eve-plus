@@ -157,11 +157,26 @@ function project(ctx: MemoryTurnCompletedContext, options: Options, live = false
     marker.turn !== ctx.turn.id ||
     marker.key !== ctx.memory.scope.key ||
     !marker.fingerprint ||
-    marker.start < 0 ||
-    !ctx.messages[marker.start] ||
-    marker.fingerprint !== digest(JSON.stringify(ctx.messages[marker.start]))
+    marker.start < 0
   )
     throw Error("Turn boundary unavailable");
+
+  // A first model call can insert a catalog before the channel's instructions.
+  // Advance only through framework context. Never search past a different
+  // contribution for a later message with the same content.
+  let start = marker.start;
+  for (;;) {
+    const opening = ctx.messages[start];
+    if (!opening) throw Error("Turn boundary unavailable");
+    if (marker.fingerprint === digest(JSON.stringify(opening))) break;
+    if (
+      opening.role !== "user" ||
+      opening.metadata?.["eve.imported"] ||
+      (opening.kind !== "context.state" && opening.kind !== "context.instruction")
+    )
+      throw Error("Turn boundary unavailable");
+    start++;
+  }
   const entries: Omit<SessionMessage, "id">[] = [];
   const selected = new Map<string, string>();
   const auth = ctx.session.auth;
@@ -182,7 +197,7 @@ function project(ctx: MemoryTurnCompletedContext, options: Options, live = false
     : auth.steeredBy?.length
       ? "unknown"
       : (auth.current?.principalId ?? "unknown");
-  for (const [i, message] of ctx.messages.slice(marker.start).entries()) {
+  for (const [i, message] of ctx.messages.slice(start).entries()) {
     if (!isConversation(message)) continue;
     const custom = options.project?.(message, ctx, { opening: i === 0 });
     if (custom !== undefined) {
