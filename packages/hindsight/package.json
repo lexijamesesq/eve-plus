@@ -1,6 +1,6 @@
 {
   "name": "@eve-plus/hindsight",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Search and read past conversations through an eve memory slot backed by Hindsight Sessions.",
   "license": "MIT",
   "keywords": [

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.1
+
+Save the opening exchange when eve adds a connection catalog before the first request. The provider still verifies the original message and scope before saving.
+
 ## 0.2.0
 
 Opt into live suggestions between model calls and recovery of failed saves across sessions. The default slot still captures completed turns only. Optional recall retries transient failures. Selected tools can also retain inline results.

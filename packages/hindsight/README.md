@@ -11,7 +11,7 @@ Install from the release tag with pnpm. The package builds its JavaScript and
 declarations from source during Git preparation.
 
 ```sh
-pnpm add 'github:lexijamesesq/eve-plus#hindsight--v0.2.0&path:packages/hindsight'
+pnpm add 'github:lexijamesesq/eve-plus#hindsight--v0.2.1&path:packages/hindsight'
 ```
 
 For pnpm installations that require approval, review the tag's commit and allow
@@ -294,6 +294,8 @@ and derived knowledge separately.
 ## Failure and retention
 
 A native eve state marker records the opening position, scope and input digest.
+The position accounts for framework state messages that eve can insert
+before the request, such as a connection catalog.
 A missing or rewritten boundary (including some compactions), cancelled or
 failed turn, or failed append can leave a gap. Capture errors log the stage
 and opaque operation reference without suppressing the answer. Hindsight
